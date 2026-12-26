@@ -1,1 +1,10 @@
 *.sh text eol=lf
+
+# Keep the byte hashes of release inputs stable across Windows and Linux.
+app/** -text
+companion/** -text
+charts/portal-validator/** -text
+build/** -text
+Dockerfile* -text
+requirements*.txt -text
+.dockerignore -text

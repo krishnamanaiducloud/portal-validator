@@ -1,0 +1,21 @@
+:root { color-scheme: dark; font: 14px/1.45 system-ui, sans-serif; background: #0b1220; color: #e8eef8 }
+body { width: 340px; padding: 18px; margin: 0 }
+h1 { margin: 0; font-size: 19px }
+p, span { color: #b4c4dc; margin: 8px 0 }
+form { margin: 16px 0 }
+input, button { box-sizing: border-box; width: 100%; margin-top: 7px; font: inherit; border-radius: 8px; padding: 8px 12px }
+input, pre { background: #111a2b; border: 1px solid #33496d }
+button { background: #9be15d; color: #0b1220; font-weight: 650; border: none; cursor: pointer }
+button:disabled { opacity: .65 }
+.consent { display: flex; gap: 8px; align-items: center; margin: 10px 0 }
+.consent input { margin: 0; width: auto }
+#summary { white-space: pre-line; overflow-wrap: anywhere }
+#result { color: #e8eef8; font-weight: 650 }
+summary, a { cursor: pointer; color: #7cc4ff }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px; font-size: 12px; user-select: all }
+[hidden] { display: none !important }
+#handoff { margin-top: 12px; padding-top: 6px; border-top: 1px solid #33496d; font-size: 13px }
+#handoff, #destination { overflow-wrap: anywhere }
+#destination { margin: 0; color: inherit }
+button.secondary { color: #b8daff; border: 1px solid #4e688c; background: transparent }
+#delivery { color: #c8e3ff }

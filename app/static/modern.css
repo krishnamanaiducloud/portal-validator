@@ -119,3 +119,78 @@ input::placeholder,textarea::placeholder{color:#5d6f8c;font-style:italic;opacity
 .navigation-cell small{color:var(--muted);font-size:.72rem;letter-spacing:.02em}
 .chip-info{background:#7cc4ff1f;color:#bfe1ff;border:1px solid #7cc4ff55}
 .outcome-chip{white-space:nowrap}
+
+/* Page discovery and per-page checks */
+.page-discovery{min-width:0;margin:16px 0;padding:12px 14px;border:1px solid var(--line);border-radius:10px}
+.page-discovery legend,.sitemap-option{font-size:13px;font-weight:650}
+.page-discovery em{font-weight:400;color:var(--muted)}
+.page-discovery:disabled{opacity:.55}
+.callout[hidden]{display:none}
+.sitemap-option{display:flex;align-items:center;gap:7px;margin-bottom:12px;flex-wrap:wrap}
+.sitemap-option code{color:var(--accent)}
+#start-urls{font:12px/1.5 ui-monospace,monospace}
+#start-page-status{font-weight:650;color:var(--warning);overflow-wrap:anywhere}
+#health-checks{margin:16px 0;overflow-wrap:anywhere}
+.health-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(205px,100%),1fr));gap:10px}
+.health-metrics>div{display:grid;gap:6px;padding:16px;border:1px solid var(--line-strong);background:var(--panel-2);border-radius:12px}
+.health-metrics strong{font-size:19px;color:var(--text);font-variant-numeric:tabular-nums}
+#health-checks small,#health-checks p{font-size:12px;color:var(--muted)}
+#health-checks details{margin:12px 0;padding:12px 16px;background:var(--panel);border-radius:10px}
+#health-checks summary{cursor:pointer;color:var(--accent);font-weight:600}
+#health-checks ul{padding:0;list-style:none}
+#health-checks li{display:grid;grid-template-columns:1fr 1fr 3fr;gap:8px;padding:8px 0;border-bottom:1px solid var(--line);font-size:13px}
+@media(max-width:650px){#health-checks li{grid-template-columns:1fr 1fr}#health-checks li small{grid-column:1/-1}}
+#authentication-failure{padding:18px;border-left:4px solid var(--warning)}
+#authentication-failure-details dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 16px;font-size:12px}
+#authentication-failure-details dt{color:var(--muted);text-transform:capitalize}
+#authentication-failure-details dd{margin:0;overflow-wrap:anywhere}
+#results,#page-results{scroll-margin-top:84px}
+#coverage{margin:16px 0;background:var(--panel-2);overflow-wrap:anywhere}
+#coverage strong{flex-shrink:0}
+#coverage[data-limited=true] strong{color:var(--warning)}
+#sitemap-status{color:var(--accent);min-width:120px}
+#page-outcomes:not([hidden]){display:flex;flex-wrap:wrap;gap:8px;margin:16px 0}
+#page-outcomes button{flex:1 0 auto;display:flex;align-items:center;justify-content:center;gap:8px;
+  padding:10px;border:1px solid var(--line);background:var(--panel-2);color:var(--text);cursor:pointer;font:600 13px system-ui,sans-serif}
+#page-outcomes .chip{font-size:13px;font-variant-numeric:tabular-nums}
+#page-outcomes button:hover,#page-outcomes button[aria-pressed=true]{border-color:var(--accent);background:var(--panel-3)}
+#route-table-wrap .outcome-badge.chip{font:650 12px/1.3 system-ui,sans-serif;padding:4px 9px}
+.page-reason,.requested-url{display:block;overflow-wrap:anywhere;margin-top:5px;font-size:11px;line-height:1.45;color:var(--muted)}
+.page-reason{max-width:148px}
+#route-table-wrap .route-cell span{color:var(--muted);font-size:11px}
+#route-table-wrap .route-cell code{font-size:12px}
+@media(max-width:550px){
+  #page-outcomes:not([hidden]){display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  #page-outcomes button{justify-content:flex-start;padding:6px;gap:4px;font-size:12px}
+  #page-outcomes button:first-child{grid-column:1/-1}
+  #route-table-wrap .route-table td:first-child,#route-table-wrap .route-table th:first-child{position:static}
+  #route-table-wrap .route-table thead th:first-child{position:sticky;left:auto}
+  .results-head{flex-wrap:wrap;gap:10px;overflow-wrap:anywhere}
+}
+#synthetics { margin: 16px 0; padding: 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
+#synthetics summary { color: var(--accent, #80caff); font-weight: 600; cursor: pointer; }
+#synthetics select, #synthetics button { margin: 12px 10px 0 0; max-width: 100%; width: auto; padding: 9px; color: inherit; background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; }
+#synthetics button { cursor: pointer; }
+#synthetics h3, #synthetics h4 { margin: 16px 0 8px; }
+.synthetic-table { max-height: 300px; overflow: auto; }
+.synthetic-table table { min-width: 100%; text-align: left; white-space: nowrap; font-size: 13px; border-collapse: collapse; }
+.synthetic-table td, .synthetic-table th, .endpoint-results li { padding: 9px 10px; border-bottom: 1px solid var(--line); }
+.endpoint-results { list-style: none; padding: 0; overflow-wrap: anywhere; }
+#real-user-browser, #companion-import { margin: 12px 0; overflow-wrap: anywhere; }
+#real-user-browser code { white-space: normal; }
+#browser-comparison { padding:16px; margin:14px 0; }
+#browser-comparison .inspect-actions { display:flex; flex-wrap:wrap; gap:8px; justify-content:flex-start; }
+#health-settings .field input[type=checkbox], #real-user-browser .field input[type=checkbox] { display:inline-block; width:auto; margin-right:4px; }
+#browser-comparison p { font-size:13px; color:var(--muted); overflow-wrap:anywhere; }
+#comparison-data { max-width:100%; overflow:auto; }
+#comparison-data table { width:100%; font-size:13px; text-align:left; border-collapse:collapse; }
+#comparison-data th, #comparison-data td { padding:9px 12px; border-bottom:1px solid var(--line); white-space:nowrap; }
+#comparison-data th { color:var(--muted); }
+@media(max-width:700px) {
+  #comparison-data thead { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+  #comparison-data table, #comparison-data tbody, #comparison-data tr { display:block; }
+  #comparison-data tr { margin-top:10px; padding:8px; border:1px solid var(--line); border-radius:10px; }
+  #comparison-data td { display:flex; justify-content:space-between; gap:8px; padding:5px; white-space:normal; overflow-wrap:anywhere; }
+  #comparison-data td::before { content:attr(data-label); color:var(--muted); }
+}
+#real-user-browser summary, #companion-import summary { cursor: pointer; }

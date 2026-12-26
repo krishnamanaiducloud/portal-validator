@@ -93,7 +93,7 @@ docker run --rm --entrypoint python --user 1000820000:0 --read-only \
   -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
   -e REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
   -e CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
-  --mount type=bind,source=/mnt/c/Mohan/my_repo/git-hub/portal-validator,target=/workspace,readonly \
+  --mount type=bind,source="$PWD",target=/workspace,readonly \
   --workdir /workspace mohankrishna999/portal-validator:1.12.6-debug \
   -m pytest -q --tb=short --show-capture=no tests
 ```

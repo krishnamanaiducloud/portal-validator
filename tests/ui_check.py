@@ -6,6 +6,76 @@ from pathlib import Path
 from playwright.async_api import async_playwright
 
 
+async def check_page_outcomes(page, saved_report):
+    """Page filters use the exclusive verdict, including unvisited and restricted URLs."""
+    inventory = []
+    for outcome, classification, reason, status in [
+        ("PASSED", "PASS", "PASS", 200),
+        ("WARNING", "PASS", "RESOURCE_SKIPPED", 200),
+        ("FAILED", "HTTP_ERROR", "HTTP_ERROR", 503),
+        ("BLOCKED", "AUTHORIZATION_DENIED", "AUTHORIZATION_DENIED", 403),
+        ("UNVERIFIED", "NOT_TESTED", "NOT_TESTED_MAX_ROUTES", None),
+        ("OUT_OF_SCOPE", "EXTERNAL_DESTINATION_DISCOVERED", "VALIDATION_SKIPPED_OUT_OF_SCOPE", None),
+    ]:
+        url = f"https://portal.example.com/{outcome.lower()}?id=5"
+        inventory.append({
+            "url": url, "route_name": outcome, "route_id": url, "status": status,
+            "page_outcome": outcome, "page_outcome_reason": reason, "classification": classification,
+            "requested_url": url, "final_url": url if status else None,
+        })
+    report = {
+        **saved_report, "route_inventory": inventory, "results": inventory[:4],
+        "summary": {**saved_report["summary"], "page_outcomes": {row["page_outcome"]: 1 for row in inventory}},
+        "sitemap": {"status": "PARTIAL", "urls_discovered": 10},
+    }
+    await page.evaluate("report => renderReport(report)", report)
+    assert "10 URLs discovered" in await page.locator("#sitemap-status").inner_text()
+    assert await page.locator('[data-page-outcome="ALL"] .chip').inner_text() == "6"
+    await page.locator("#result-search").fill("503")
+    assert await page.locator("#result-list .route-cell code").inner_text() == "/failed?id=5"
+    for row in inventory:
+        selector = page.locator(f'[data-page-outcome="{row["page_outcome"]}"]')
+        await selector.click()
+        assert await selector.get_attribute("aria-pressed") == "true"
+        assert await page.locator("#result-list .route-name-cell strong").all_text_contents() == [row["route_name"]]
+        if row["page_outcome"] == "UNVERIFIED":
+            assert "Page limit reached" in await page.locator("#result-list").inner_text()
+        if row["page_outcome"] == "WARNING":
+            assert await page.locator("#result-list .warning-count").inner_text() == "1"
+    await page.locator("#result-filter").select_option("failure")
+    assert await page.locator("#result-list .http-status").inner_text() == "503"
+    for category, status, outcome, guidance in [
+        ("CHALLENGE_REQUIRED", 403, "BLOCKED", "browser challenge"),
+        ("ACCESS_RESTRICTED", 429, "BLOCKED", "retry window"),
+        ("PAGE_RENDER_ERROR", 200, "FAILED", "blank"),
+        ("DNS_ERROR", None, "FAILED", "hostname"),
+    ]:
+        blocked = {
+            **report, "scan_status": "FAILED", "authentication_status": "FAILED",
+            "start_page": {"requested_url": "https://site.example/?token=private", "status": status,
+                           "page_outcome": outcome, "page_outcome_reason": category},
+            "authentication_error": {"category": category, "http_status": status},
+        }
+        await page.evaluate("report => renderReport(report)", blocked)
+        assert await page.locator("#page-outcomes").is_hidden()
+        assert await page.locator("#result-list .route-row").count() == 0
+        start = await page.locator("#start-page-status").inner_text()
+        assert outcome.title() in start and "site.example" in start and "private" not in start
+        if status:
+            assert f"HTTP {status}" in start
+        else:
+            assert "HTTP" not in start
+        assert guidance in await page.locator("#authentication-failure-guidance").inner_text()
+        assert "Authentication status" not in await page.locator("#authentication-failure-details").inner_text()
+        assert "AUTHENTICATION STATUS" not in (await page.locator("#summary").inner_text()).upper()
+        assert await page.locator('[data-coverage-dimension="authentication"] strong').inner_text() == "NOT_TESTED"
+        assert await page.locator("#sitemap-status").count() == 0
+        assert "Authentication failed" not in await page.locator("#coverage").inner_text()
+    await page.evaluate("report => renderReport(report)", saved_report)
+    assert await page.locator("#page-outcomes").is_hidden()
+    assert await page.locator("#page-results").is_visible()
+
+
 async def check_scan_isolation(page, saved_report):
     """Exercise real submission plus delayed transport races without target traffic."""
     created = asyncio.Event()
@@ -148,6 +218,9 @@ async def check_scan_isolation(page, saved_report):
       byId('result-filter').value = 'failure';
       renderRows();
     }""", saved_report)
+    # A denied view is evidence of restricted access, never a broken application.
+    assert await page.locator("#result-list .route-row").count() == 0
+    await page.locator('[data-summary-action="access"]').click()
     assert await page.locator("#result-list .route-row").count() == 1
     assert "AUTHORIZATION_DENIED" in await page.locator("#result-list").inner_text()
     assert "403" in await page.locator("#result-list").inner_text()
@@ -188,7 +261,7 @@ async def main():
         await page.route("**/api/auth-profiles", profile_list_fixture)
         await page.goto(base_url, wait_until="networkidle")
         build_metadata = await page.evaluate("async () => (await fetch('/api/diagnostics/build', {cache:'no-store'})).json()")
-        assert build_metadata["version"] == "1.13.12"
+        assert build_metadata["version"] == await page.evaluate("FRONTEND_VERSION")
         assert await page.evaluate("loadedFrontendSha256") == build_metadata["frontend_sha256"]
         assert await page.evaluate("loadedFrontendIntegrity.startsWith('sha256-')")
         assert "Frontend matched" in await page.locator("#build-summary").text_content()
@@ -237,6 +310,13 @@ async def main():
         await page.wait_for_function("document.querySelector('#timeout').max === '2147483647'")
         assert await page.locator("#pages").input_value() == "500"
         assert await page.locator("#pages").get_attribute("max") is None
+        assert await page.locator("#query-policy").input_value() == "preserve"
+        assert await page.locator("#start-urls").input_value() == ""
+        assert not await page.locator("#include-sitemap").is_checked()
+        await page.locator("#links").uncheck()
+        assert await page.locator("#start-urls").is_disabled()
+        assert await page.locator("#include-sitemap").is_disabled()
+        await page.locator("#links").check()
         assert "Maximum time / route" in await page.locator("#timeout").evaluate("element => element.closest('label').textContent")
         assert await page.locator("#min-observation").input_value() == "300"
         assert await page.locator("#network-quiet").input_value() == "300"
@@ -1254,6 +1334,8 @@ async def main():
         await page.route("**/api/scans/ui-policy/report", fixture_report)
         await page.locator("#auth-mode").select_option("none")
         await page.locator("#target").fill("portal.example.com")
+        await page.locator("#start-urls").fill(" /help \n\nhttps://portal.example.com/reports?id=1,2 ")
+        await page.locator("#include-sitemap").check()
         await page.locator("#read-post-settings > summary").click()
         await page.locator("#add-read-post").click()
         await page.locator(".operation-host").fill("api.example.net")
@@ -1273,6 +1355,11 @@ async def main():
         await page.locator("#run-button").click()
         await page.wait_for_function("() => !document.getElementById('run-button').disabled && document.getElementById('progress').hidden")
         assert len(submitted) == 1
+        assert submitted[0]["include_sitemap"] is True
+        assert submitted[0]["start_urls"] == ["/help", "https://portal.example.com/reports?id=1,2"]
+        assert submitted[0]["query_parameter_policy"] == "preserve"
+        await page.locator("#start-urls").fill("")
+        await page.locator("#include-sitemap").uncheck()
         assert submitted[0]["approved_read_post_operations"] == [
             {"method": "POST", "host": "api.example.net", "path": "/v1/query"},
         ]
@@ -1296,6 +1383,7 @@ async def main():
         await page.unroute("**/api/scans/ui-policy/report", fixture_report)
         await page.locator(".remove-operation").click()
         await page.locator("#read-post-settings > summary").click()
+        await check_page_outcomes(page, saved_report)
         await check_scan_isolation(page, saved_report)
         for inventory_size in (100, 500, 1000):
             large_inventory = await page.evaluate("""

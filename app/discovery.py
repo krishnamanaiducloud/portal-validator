@@ -13,6 +13,8 @@ from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit, urlun
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import Error as PlaywrightError
 
+from app.security import is_sensitive_key
+
 
 DOCUMENT_NAVIGATION = "DOCUMENT_NAVIGATION"
 SEMANTIC_LINK_NAVIGATION = "SEMANTIC_LINK_NAVIGATION"
@@ -95,6 +97,29 @@ def is_document_route_candidate(url: str) -> bool:
     """Exclude explicit resource links, not speculative API/path-name matches."""
     path = unquote(urlsplit(url).path).rstrip("/").lower()
     return not any(path.endswith(extension) for extension in NON_DOCUMENT_EXTENSIONS)
+
+
+DANGEROUS_PATH_WORDS = (
+    "delete", "destroy", "restart", "reboot", "deploy", "approve",
+    "terminate", "logout", "remove", "signout", "log-out", "sign-out",
+)
+
+
+def unsafe_discovery_url(url: str) -> bool:
+    """Do not follow action links, including encoded paths and query-driven actions."""
+    parsed = urlsplit(url)
+    fragment_path, _, fragment_query = parsed.fragment.partition("?")
+    path = unquote(parsed.path + "/" + fragment_path).lower()
+    if any(word in path for word in DANGEROUS_PATH_WORDS):
+        return True
+    for query in (parsed.query, fragment_query):
+        for key, value in parse_qsl(query, keep_blank_values=True):
+            if key.lower() in DANGEROUS_PATH_WORDS:
+                return True
+            if key.lower() in {"action", "operation", "cmd", "command", "do", "method", "task"}:
+                if dangerous_control_label(value) or any(word in value.lower() for word in DANGEROUS_PATH_WORDS):
+                    return True
+    return False
 
 
 TRACKING_QUERY_PREFIXES = ("utm_",)
@@ -370,7 +395,7 @@ def normalize_route_url(
         for key, item_value in parse_qsl(parsed.query, keep_blank_values=True):
             lowered = key.lower()
             if (
-                lowered in SENSITIVE_QUERY_KEYS
+                lowered in SENSITIVE_QUERY_KEYS or is_sensitive_key(lowered)
                 or lowered in TRACKING_QUERY_KEYS
                 or lowered.startswith(TRACKING_QUERY_PREFIXES)
             ):
@@ -394,7 +419,7 @@ def normalize_route_url(
             for key, item_value in parse_qsl(fragment_query, keep_blank_values=True):
                 lowered = key.lower()
                 if (
-                    lowered in SENSITIVE_QUERY_KEYS
+                    lowered in SENSITIVE_QUERY_KEYS or is_sensitive_key(lowered)
                     or lowered in TRACKING_QUERY_KEYS
                     or lowered.startswith(TRACKING_QUERY_PREFIXES)
                 ):
@@ -408,6 +433,21 @@ def normalize_route_url(
             fragment = f"{fragment}?{sanitized_fragment_query}"
     path = parsed.path or "/"
     return urlunsplit((scheme, netloc, path, query, fragment))
+
+
+def additional_page_routes(locations: list[str], source: str, base_url: str) -> list[DiscoveredRoute]:
+    """Resolve explicit paths and sitemap locations against the validated landing page."""
+    routes = []
+    for location in locations:
+        url = normalize_route_url(location, base_url=base_url, query_policy="preserve")
+        if not url or unsafe_discovery_url(url):
+            continue
+        mode = navigation_mode_for_route(url, source, base_url)
+        routes.append(DiscoveredRoute(
+            url=url, label="", source=source, discovery_type=source.upper(),
+            navigation_mode=mode if mode == HASH_ROUTE_TRANSITION else DOCUMENT_NAVIGATION,
+        ))
+    return routes
 
 
 def safe_navigation_control(attributes: dict[str, str | None]) -> bool:
@@ -725,7 +765,7 @@ async (maximumScrolls) => {
         try { url = new URL(raw, document.baseURI).href; } catch (_) { continue; }
         if (seen.has(url)) continue;
         seen.add(url);
-        const labelledBy = (element.getAttribute('aria-labelledby') || '').split(/\s+/)
+        const labelledBy = (element.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)
           .map(id => document.getElementById(id)?.textContent || '').join(' ').replace(/\s+/g, ' ').trim();
         const ariaLabel = (element.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
         const visibleLabel = (element.textContent || '').replace(/\s+/g, ' ').trim();
@@ -929,6 +969,13 @@ CDK_MENU_DISMISSAL_SCRIPT = r"""
 """.replace("/* NAVIGATION_DOM_HELPERS */", NAVIGATION_DOM_HELPERS)
 
 
+MENU_POINTER_ACTION_TIMEOUT_MS = 2000
+
+
+class MenuControlObstructed(RuntimeError):
+    """A menu control could not receive the pointer (covered by an overlay or not interactable)."""
+
+
 async def _reveal_navigation_menu(page, element, timeout_ms: int) -> tuple[bool, bool]:
     """Reveal one evidenced menu, retaining a lazily created portal's opener."""
     deadline = asyncio.get_running_loop().time() + timeout_ms / 1000
@@ -972,11 +1019,24 @@ async def _reveal_navigation_menu(page, element, timeout_ms: int) -> tuple[bool,
             before = await element.evaluate(MENU_REVEALED_SCRIPT, True)
     if before["panelVisible"] and not before["collapsed"]:
         return False, False
-    await element.hover(timeout=remaining_ms())
+
+    async def pointer(action) -> None:
+        # A control under an overlay (a cookie banner, a chat widget) never
+        # receives the pointer; Playwright would retry until the whole budget
+        # is gone. Give up on this one control quickly. The validator never
+        # dismisses consent banners itself.
+        try:
+            await action(timeout=min(remaining_ms(), MENU_POINTER_ACTION_TIMEOUT_MS))
+        except PlaywrightTimeoutError as error:
+            raise MenuControlObstructed(
+                "The navigation control is covered or not interactable; it was skipped.",
+            ) from error
+
+    await pointer(element.hover)
     revealed = await element.evaluate(MENU_REVEALED_SCRIPT)
     if not ((revealed["expanded"] and not before["expanded"]) or
             (revealed["panelVisible"] and not before["panelVisible"])):
-        await element.click(timeout=remaining_ms())
+        await pointer(element.click)
     await page.wait_for_function(MENU_READY_SCRIPT, arg=element, timeout=remaining_ms())
     revealed = await element.evaluate(MENU_REVEALED_SCRIPT)
     return True, bool((revealed["expanded"] and not before["expanded"]) or
@@ -1002,6 +1062,12 @@ async def _expand_one_menu(
         try:
             activated, revealed = await _reveal_navigation_menu(page, element, timeout_ms)
             result["menus_expanded"] = int(revealed)
+        except MenuControlObstructed:
+            # Count it as an unresolved control and continue with the others.
+            result["activated"] = 0
+            result["skipped"] = int(result.get("skipped", 0)) + 1
+            result["obstructed"] = True
+            return result
         except Exception as error:
             if not context_replacement_error(error):
                 raise
@@ -1194,7 +1260,8 @@ async def expand_safe_navigation(
             await on_routes_discovered(panel_routes)
     unique: dict[str, DiscoveredRoute] = {}
     for route in routes:
-        key = discovered_route_key(route, normalize_route_url(route.url) or route.url)
+        # Keep query-addressed siblings until the scan applies its chosen policy.
+        key = discovered_route_key(route, normalize_route_url(route.url, query_policy="preserve") or route.url)
         existing = unique.get(key)
         if (existing is None or (not existing.label and route.label)
                 or len(route.navigation_hierarchy) > len(existing.navigation_hierarchy)):
@@ -1340,19 +1407,33 @@ class ActivationOutcomeError(RuntimeError):
         self.observed = dict(observed or {})
 
 
+class ViewControlUnavailable(RuntimeError):
+    """The observed control (or its parent menu) is not uniquely present in the current page state.
+
+    Typically an earlier activation changed the page, for example selecting
+    another tab removed a dependent tab list. A fresh copy of the source
+    document restores the state in which the control was discovered.
+    """
+
+
 async def activate_ui_view(
     page, control: dict[str, str], timeout_ms: int, *, observe_timeout_ms: int | None = None,
+    locate_timeout_ms: int | None = None,
 ) -> None:
     """Activate one evidenced navigation view and verify a real UI transition.
 
     ``observe_timeout_ms`` bounds the wait for the activation's observable
     outcome, so an activation that changes nothing is reported as such
-    instead of consuming the whole route budget.
+    instead of consuming the whole route budget. ``locate_timeout_ms`` bounds
+    the wait for the control itself (``ViewControlUnavailable`` when it expires).
     """
     deadline = asyncio.get_running_loop().time() + timeout_ms / 1000
 
     def observe_ms() -> int:
         return min(remaining_ms(), observe_timeout_ms) if observe_timeout_ms else remaining_ms()
+
+    def locate_ms() -> int:
+        return min(remaining_ms(), locate_timeout_ms) if locate_timeout_ms else remaining_ms()
 
     def remaining_ms() -> int:
         remaining = int((deadline - asyncio.get_running_loop().time()) * 1000)
@@ -1361,13 +1442,14 @@ async def activate_ui_view(
         return remaining
 
     async def wait_for_control(script, value, message):
+        wait_ms = locate_ms()
         try:
             return await retry_dom_operation(
-                page, lambda: page.wait_for_function(script, arg=value, timeout=remaining_ms()),
-                timeout_ms=remaining_ms(),
+                page, lambda: page.wait_for_function(script, arg=value, timeout=wait_ms),
+                timeout_ms=wait_ms,
             )
         except (PlaywrightTimeoutError, TimeoutError) as error:
-            raise RuntimeError(message) from error
+            raise ViewControlUnavailable(message) from error
 
     for label in json.loads(control.get("ancestors", "[]")):
         opener_handle = await wait_for_control(
@@ -1381,7 +1463,7 @@ async def activate_ui_view(
                     "element => {" + NAVIGATION_DOM_HELPERS + "return describeView(element);}",
                 )
                 if parent_view:
-                    await activate_ui_view(page, parent_view, remaining_ms())
+                    await activate_ui_view(page, parent_view, remaining_ms(), locate_timeout_ms=locate_timeout_ms)
                 else:
                     await _reveal_navigation_menu(page, opener, remaining_ms())
             elif await opener_handle.json_value() != "open":
@@ -1444,6 +1526,8 @@ async def activate_ui_view(
           const p = e.getRootNode().querySelector('#' + CSS.escape(panel));
           const style = p && getComputedStyle(p), rect = p && p.getBoundingClientRect();
           return {requiresSelection:e.hasAttribute('aria-selected'),
+            panelExisted:!!p, wasSelected:e.getAttribute('aria-selected') === 'true',
+            mainText:(document.querySelector('main,[role="main"]') || document.body).innerText,
             panelText:p?.innerText || '',
             wasHidden:!p || !!p.closest('[hidden],[inert],[aria-hidden="true"]') ||
               style.display === 'none' || style.visibility === 'hidden' || rect.width <= 0 || rect.height <= 0};
@@ -1475,7 +1559,25 @@ async def activate_ui_view(
 
 
 async def _wait_for_panel(page, element, control, evidence, timeout_ms: int) -> None:
-    await page.wait_for_function(r"""({element, panel, requiresSelection, wasHidden, panelText}) => {
+    await page.wait_for_function(r"""({element, panel, requiresSelection, wasHidden, panelText,
+                                        panelExisted, wasSelected, mainText, identity, label, scope}) => {
+      /* NAVIGATION_DOM_HELPERS */
+      if (!panelExisted && requiresSelection && !wasSelected &&
+          !document.getElementById(panel) && !(element.isConnected && element.getRootNode().querySelector('#' + CSS.escape(panel)))) {
+        // aria-controls names an element that does not exist (a dangling
+        // reference). The tab still worked if it, or the identical tab a
+        // framework re-rendered in its place, became selected AND the visible
+        // content changed. A tab that changes nothing still fails.
+        let current = element.isConnected ? element : null;
+        if (!current) {
+          const matches = navigationRoots().flatMap(root => Array.from(root.querySelectorAll(viewSelector)))
+            .filter(other => { const view = describeView(other, true);
+              return view && view.identity === identity && view.label === label && view.scope === scope; });
+          current = matches.length === 1 ? matches[0] : null;
+        }
+        const text = (document.querySelector('main,[role="main"]') || document.body).innerText;
+        return !!current && current.getAttribute('aria-selected') === 'true' && !!text && text !== mainText;
+      }
       if (!element.isConnected) return false;
       const target = element.getRootNode().querySelector('#' + CSS.escape(panel));
       if (!target || target.closest('[hidden],[inert],[aria-hidden="true"]')) return false;
@@ -1484,7 +1586,8 @@ async def _wait_for_panel(page, element, control, evidence, timeout_ms: int) -> 
       if (target.innerText && target.innerText !== panelText) return true;
       return requiresSelection ? element.getAttribute('aria-selected') === 'true' :
         wasHidden || element.classList.contains('active') || element.parentElement?.classList.contains('active');
-    }""", arg={"element": element, **control, **evidence}, timeout=timeout_ms)
+    }""".replace("/* NAVIGATION_DOM_HELPERS */", NAVIGATION_DOM_HELPERS),
+        arg={"element": element, **control, **evidence}, timeout=timeout_ms)
 
 
 async def restore_navigation_hierarchy(
@@ -1616,12 +1719,18 @@ async def perform_route_navigation(
     navigation_hierarchy: tuple[str, ...] = (),
     on_popup: Callable[[Any], Awaitable[None]] | None = None,
     activation_timeout_ms: int | None = None,
+    guarded_goto: Callable[[Any, str, int], Awaitable[Any]] | None = None,
 ):
     """Navigate a document or transition an existing SPA document.
 
     Playwright correctly returns no Response for same-document transitions; callers use
     the returned boolean as the navigation signal instead of fabricating an HTTP result.
     """
+    async def navigate_document(target: str, budget_ms: int):
+        if guarded_goto is not None:
+            return await guarded_goto(page, target, budget_ms)
+        return await page.goto(target, wait_until="domcontentloaded", timeout=budget_ms)
+
     await close_validator_popovers(page)
     if mode == UI_VIEW_ACTIVATION:
         if view_control is None:
@@ -1641,14 +1750,33 @@ async def perform_route_navigation(
                 await page.evaluate(SAME_DOCUMENT_TRANSITION_SCRIPT, {"target": url, "mode": HASH_ROUTE_TRANSITION})
                 await page.wait_for_function("target => location.href === target", arg=url, timeout=timeout_ms)
             else:
-                response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                response = await navigate_document(url, timeout_ms)
             if response is not None:
                 # Returning from a history-based panel may reload the source
                 # document. Capture its initially selected panel BEFORE the
                 # next click; otherwise that baseline becomes a false extra
                 # inactive view after the application changes selection.
                 await discover_page_routes(page, 0)
-        await activate_ui_view(page, view_control, timeout_ms, observe_timeout_ms=activation_timeout_ms)
+        started = asyncio.get_running_loop().time()
+        try:
+            await activate_ui_view(
+                page, view_control, timeout_ms, observe_timeout_ms=activation_timeout_ms,
+                # Without a fresh document, look for the control only briefly:
+                # an earlier activation may have removed it (a dependent tab list).
+                locate_timeout_ms=activation_timeout_ms if response is None else None,
+            )
+        except ViewControlUnavailable:
+            remaining_ms = timeout_ms - int((asyncio.get_running_loop().time() - started) * 1000)
+            if response is not None or remaining_ms <= 1000:
+                raise
+            # Reload the same in-scope source document once (a GET, no replayed
+            # clicks) to restore the state in which the control was discovered.
+            response = await navigate_document(url, remaining_ms)
+            await discover_page_routes(page, 0)
+            remaining_ms = timeout_ms - int((asyncio.get_running_loop().time() - started) * 1000)
+            if remaining_ms <= 0:
+                raise
+            await activate_ui_view(page, view_control, remaining_ms, observe_timeout_ms=activation_timeout_ms)
         return response, True, "UI_TAB_CONTROL"
     if mode == SEMANTIC_LINK_NAVIGATION:
         responses = []
@@ -1776,7 +1904,7 @@ async def perform_route_navigation(
         await page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
         return None, False, "OBSERVED_POPUP_DOCUMENT"
     if mode in DOCUMENT_NAVIGATIONS:
-        response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        response = await navigate_document(url, timeout_ms)
         if response is None:
             raise RuntimeError("Document navigation completed without an HTTP response")
         return response, False, "DOCUMENT"
@@ -1831,9 +1959,7 @@ async def perform_route_navigation(
         if not source_is_current_document:
             if source_document_url is None:
                 raise RuntimeError("Displaced SPA source document has no observed GET restoration target")
-            restored_response = await page.goto(
-                source_document_url, wait_until="domcontentloaded", timeout=timeout_ms,
-            )
+            restored_response = await navigate_document(source_document_url, timeout_ms)
             if restored_response is None:
                 raise RuntimeError("Source document restoration completed without an HTTP response")
     activated = await activate_semantic_route(

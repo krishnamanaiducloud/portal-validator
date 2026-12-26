@@ -112,6 +112,9 @@ async def test_route_timeout_bounds_a_real_main_document_request(production_spa,
     report = await execute_scan(scan_request(origin, max_pages=1))
     assert report["scan_status"] == "FAILED"
     assert report["authentication_error"]["category"] == "AUTHENTICATION_TIMEOUT"
+    # No sign-in was configured, so the advice is about the site, not an identity provider.
+    assert "did not respond" in report["authentication_error"]["remediation"]
+    assert "identity" not in report["authentication_error"]["remediation"].lower()
     assert report["results"] == report["route_inventory"] == []
     assert 800 <= report["authentication_error"]["duration_ms"] < 1800
 

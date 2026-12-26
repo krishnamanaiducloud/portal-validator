@@ -34,7 +34,8 @@ openssl("req", "-newkey", "rsa:2048", "-nodes", "-batch",
         "-keyout", str(root / "server.key"), "-out", str(root / "server.csr"),
         "-subj", "/CN=localhost")
 (root / "server.ext").write_text(
-    "subjectAltName=DNS:localhost,IP:127.0.0.1\n"
+    # The same listener is reachable by IP for the negative hostname check.
+    "subjectAltName=DNS:localhost\n"
     "basicConstraints=critical,CA:FALSE\n"
     "keyUsage=critical,digitalSignature,keyEncipherment\n"
     "extendedKeyUsage=serverAuth\n"
@@ -52,6 +53,7 @@ class Handler(BaseHTTPRequestHandler):
         body = b"<title>Strict TLS release fixture</title><main>Healthy read-only page</main>"
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
+        self.send_header("Set-Cookie", "fixture=present; Secure; HttpOnly; SameSite=Strict; Path=/")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -78,8 +80,11 @@ import importlib.metadata as m
 import json
 import os
 from pathlib import Path
+import sqlite3
+import ssl
 import subprocess
 import time
+from urllib.parse import urlsplit
 from urllib.request import urlopen
 from playwright.sync_api import sync_playwright
 from app.build_info import build_diagnostics
@@ -93,7 +98,7 @@ for name in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
     assert os.environ[name] == expected_bundle
 identity = build_diagnostics()
 print("BUILD_IDENTITY=" + json.dumps(identity), flush=True)
-assert identity["version"] == "1.13.12"
+assert identity["version"] == VALIDATOR_VERSION == "1.13.15.6-patched"
 # An explicitly selected, uncommitted release snapshot must be compared with
 # the operator's expected hashes rather than falsely claiming a Git revision.
 snapshot_path = os.getenv("RELEASE_SMOKE_SOURCE_HASHES")
@@ -108,7 +113,7 @@ if snapshot_path:
 else:
     assert identity["source_integrity"]["status"] == "VERIFIED"
 print("PLAYWRIGHT_VERSION=" + m.version("playwright"), flush=True)
-assert m.version("playwright") == "1.64.1"
+assert m.version("playwright") == "1.65.1"
 packages = {}
 for record in Path("/usr/lib/apk/db/installed").read_text().split("\n\n"):
     fields = dict(line.split(":", 1) for line in record.splitlines() if ":" in line)
@@ -121,12 +126,32 @@ subprocess.run(["certutil", "-L", "-d", "sql:" + os.environ["CHROMIUM_NSS_DB"]],
 with urlopen(os.environ["RELEASE_SMOKE_TLS_ORIGIN"], timeout=30) as response:
     assert response.status == 200
 print("PYTHON_STRICT_LOCAL_TLS=true", flush=True)
+port = urlsplit(os.environ["RELEASE_SMOKE_TLS_ORIGIN"]).port
+try:
+    ssl.get_server_certificate(("127.0.0.1", port), ca_certs=expected_bundle, timeout=10)
+except ssl.SSLCertVerificationError as exc:
+    assert exc.verify_code == 64, exc
+else:
+    raise AssertionError("The trusted certificate does not cover the IP address")
+print("HOSTNAME_MISMATCH_REJECTED=true", flush=True)
+db = sqlite3.connect(":memory:")
+try:
+    db.execute("CREATE VIRTUAL TABLE pages USING fts5(title)")
+    db.execute("INSERT INTO pages VALUES ('Healthy portal')")
+    db.commit()
+    db.execute("DELETE FROM pages")
+    db.rollback()
+    assert db.execute("SELECT title FROM pages WHERE pages MATCH 'portal'").fetchone() == ("Healthy portal",)
+    assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+finally:
+    db.close()
+print("SQLITE_FTS_AND_ROLLBACK=" + sqlite3.sqlite_version, flush=True)
 with sync_playwright() as p:
     print("CHROMIUM_EXECUTABLE=" + p.chromium.executable_path, flush=True)
     assert Path(p.chromium.executable_path).is_file()
     browser = p.chromium.launch(headless=True)
     print("CHROMIUM_VERSION=" + browser.version, flush=True)
-    assert browser.version.startswith("158.0.8127.18"), browser.version
+    assert browser.version == "159.0.8154.112", browser.version
     try:
         if os.getenv("RELEASE_SMOKE_EMULATED_ARM64") == "true":
             print("CHROMIUM_PAGE_TEST_SKIPPED=emulated-arm64-gpu-process-unsupported", flush=True)
@@ -135,6 +160,8 @@ with sync_playwright() as p:
             response = page.goto(os.environ["RELEASE_SMOKE_TLS_ORIGIN"], wait_until="domcontentloaded", timeout=30000)
             assert response.status == 200
             assert page.title() == "Strict TLS release fixture"
+            assert any(c["name"] == "fixture" and c["secure"] and c["httpOnly"]
+                       for c in page.context.cookies())
             print("CHROMIUM_STRICT_LOCAL_NSS_TLS=true", flush=True)
             if os.getenv("RELEASE_SMOKE_PUBLIC_HTTPS") == "true":
                 response = page.goto("https://google.com", wait_until="domcontentloaded", timeout=30000)
@@ -143,11 +170,23 @@ with sync_playwright() as p:
                 print("PUBLIC_HTTPS_TITLE=" + page.title(), flush=True)
     finally:
         browser.close()
+    if os.getenv("RELEASE_SMOKE_EMULATED_ARM64") != "true":
+        browser = p.chromium.launch(headless=True, executable_path=p.chromium.executable_path)
+        try:
+            assert browser.version == "159.0.8154.112"
+            page = browser.new_page()
+            assert page.goto(os.environ["RELEASE_SMOKE_TLS_ORIGIN"], timeout=30000).status == 200
+            assert page.title() == "Strict TLS release fixture"
+            assert any(c["name"] == "fixture" and c["value"] == "present"
+                       for c in page.context.cookies())
+            print("FULL_CHROME_STRICT_TLS_AND_COOKIES=true", flush=True)
+        finally:
+            browser.close()
 log_path = Path("/tmp/portal-release-uvicorn.log")
 log_stream = log_path.open("w")
-command = ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080", "--proxy-headers", "--forwarded-allow-ips=*"]
+command = ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080", "--no-proxy-headers"]
 if os.getenv("RELEASE_SMOKE_DEBUG") == "true":
-    command = ["python", "-m", "debugpy", "--listen", "0.0.0.0:5678", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080", "--reload"]
+    command = ["python", "-m", "debugpy", "--listen", "0.0.0.0:5678", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080", "--no-proxy-headers", "--reload"]
 process = subprocess.Popen(command, stdout=log_stream, stderr=subprocess.STDOUT)
 startup_started = time.monotonic()
 try:

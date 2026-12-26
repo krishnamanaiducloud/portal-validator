@@ -210,6 +210,23 @@ class RouteNetworkActivity:
         self._generation[route_id] = self._generation.get(route_id, 0) + 1
 
 
+def api_challenged(event: dict[str, Any]) -> bool:
+    """A challenge response is distinct from a client-side policy denial."""
+    return not event.get("blocked_by_validator") and event.get("http_classification") == "CHALLENGE_REQUIRED"
+
+
+def target_api_failure(event: dict[str, Any]) -> bool:
+    """Count application HTTP failures and genuine request failures once."""
+    if event.get("blocked_by_validator") or api_challenged(event):
+        return False
+    status = event.get("status")
+    if isinstance(status, int) and 400 <= status < 600:
+        return True
+    if event.get("request_canceled") or event.get("lifecycle_status") in {"CANCELED", "INCOMPLETE"}:
+        return False
+    return bool(event.get("error") or event.get("request_failed") or event.get("lifecycle_status") == "FAILED")
+
+
 def summarize_route_api_coverage(events: list[dict[str, Any]]) -> dict[str, int | str]:
     """Report business-API coverage separately from config and authentication."""
     application_events = [
@@ -227,14 +244,17 @@ def summarize_route_api_coverage(events: list[dict[str, Any]]) -> dict[str, int 
         )
     ]
     blocked = sum(bool(event.get("blocked_by_validator")) for event in application_events)
+    challenged = sum(api_challenged(event) for event in application_events)
     executed = sum(
-        not event.get("blocked_by_validator")
+        not event.get("blocked_by_validator") and not api_challenged(event)
         and bool(event.get("request_dispatched") or event.get("response_seen")
                  or ("request_dispatched" not in event and isinstance(event.get("status"), int)))
         for event in application_events
     )
     return {
         "api_coverage": (
+            "APPLICATION_API_PARTIAL" if challenged and executed else
+            "APPLICATION_API_CHALLENGED" if challenged else
             "APPLICATION_API_OBSERVED" if executed else
             "APPLICATION_API_BLOCKED" if blocked else
             "NO_APPLICATION_API_OBSERVED"
@@ -243,6 +263,7 @@ def summarize_route_api_coverage(events: list[dict[str, Any]]) -> dict[str, int 
         "application_apis_observed": len(application_events),
         "application_apis_executed": executed,
         "blocked_api_attempts": blocked,
+        **({"challenged_api_attempts": challenged} if challenged else {}),
     }
 
 

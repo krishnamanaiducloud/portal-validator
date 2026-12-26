@@ -317,6 +317,9 @@ async def test_popup_about_blank_baseline_uses_actual_document_timing_without_re
             # that currently initialize the observer after document commit.
             await popup.evaluate("""() => {
               window.__portalValidatorObservedRoutes = [{url:'about:blank', mode:'document'}];
+              window.addEventListener('hashchange', event => {
+                window.__testObservedHashURL = event.newURL;
+              }, {once: true});
             }""")
             response, transitioned, _activation = await perform_route_navigation(
                 popup, workspace + "#/reports", HASH_ROUTE_TRANSITION, 5000,
@@ -325,6 +328,12 @@ async def test_popup_about_blank_baseline_uses_actual_document_timing_without_re
             )
             assert response is None
             assert transitioned is True
+            # The URL changes before Chromium dispatches the application's
+            # hashchange handler. Observe that event before checking its DOM.
+            await popup.wait_for_function(
+                "target => window.__testObservedHashURL === target",
+                arg=workspace + "#/reports", timeout=5000,
+            )
             assert document_requests.count(workspace) == 1
             assert await popup.opener() == opener
             assert await popup.locator("#content").inner_text() == "Reports application content"

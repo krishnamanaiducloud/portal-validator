@@ -1,0 +1,8 @@
+{
+  "lab": {
+    "origin": "https://portal.test:8443",
+    "header_env": {"X-Monitor-Token": "PV_LAB_MONITOR_TOKEN"},
+    "health_path": "/health",
+    "readiness_selector": "#app-ready"
+  }
+}

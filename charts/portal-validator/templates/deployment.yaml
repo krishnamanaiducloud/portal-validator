@@ -1,0 +1,217 @@
+{{- if ne (empty .Values.monitoring.configMap) (empty .Values.monitoring.existingClaim) -}}
+{{- fail "monitoring.configMap and monitoring.existingClaim must be configured together" -}}
+{{- end -}}
+{{- if and .Values.monitoring.credentials (not .Values.monitoring.profilesConfigMap) -}}
+{{- fail "monitoring.credentials requires monitoring.profilesConfigMap" -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "portal-validator.fullname" . | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "portal-validator.labels" . | nindent 4 }}
+spec:
+  # Scan jobs and browser sessions belong to a single process.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "portal-validator.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "portal-validator.labels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubernetes.io/arch: amd64
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        {{- with .Values.fsGroup }}
+        fsGroup: {{ . }}
+        fsGroupChangePolicy: OnRootMismatch
+        {{- end }}
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: portal-validator
+          image: {{ printf "%s:%s@%s" .Values.image.repository .Values.image.tag .Values.image.digest | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080", "--no-proxy-headers", "--no-access-log"]
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: PORTAL_VALIDATOR_IMAGE_DIGEST
+              value: {{ .Values.image.digest | quote }}
+            - name: PORTAL_VALIDATOR_SECURE_MODE
+              value: "true"
+            - name: PORTAL_VALIDATOR_USERS_FILE
+              value: /etc/portal-validator/auth/users.json
+            - name: PORTAL_VALIDATOR_ALLOWED_HOSTS
+              value: {{ join "," .Values.dashboard.allowedHosts | quote }}
+            - name: PORTAL_VALIDATOR_ALLOWED_CIDRS
+              value: {{ join "," .Values.dashboard.allowedCIDRs | quote }}
+            - name: PORTAL_VALIDATOR_TRUSTED_PROXY_CIDRS
+              value: {{ join "," .Values.dashboard.trustedProxyCIDRs | quote }}
+            {{- if .Values.monitoring.configMap }}
+            - name: SYNTHETIC_MONITORS_FILE
+              value: /etc/portal-validator/schedules/monitors.json
+            - name: SYNTHETIC_HISTORY_DB
+              value: /history/monitors.db
+            {{- end }}
+            {{- if .Values.monitoring.profilesConfigMap }}
+            - name: MONITORING_PROFILES_FILE
+              value: /etc/portal-validator/monitoring/profiles.json
+            {{- end }}
+            {{- range .Values.monitoring.credentials }}
+            - name: {{ .env | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .secret | quote }}
+                  key: {{ .key | quote }}
+            {{- end }}
+            - name: MAX_CONCURRENT_SCANS
+              value: {{ .Values.maxConcurrentScans | quote }}
+            - name: SESSION_STATE_DIR
+              value: /auth
+            - name: HOME
+              value: /tmp/portal-validator-home
+            - name: PORTAL_VALIDATOR_MANAGED_CA_BUNDLE
+              value: /etc/portal-validator/certs/ca-bundle.crt
+            - name: PORTAL_VALIDATOR_ADDITIONAL_CA_DIRS
+              value: /etc/portal-validator/enterprise
+            - name: PORTAL_VALIDATOR_BROWSER_CA_DIRS
+              value: /etc/portal-validator/enterprise
+            {{- if .Values.authPoliciesConfigMap }}
+            - name: PORTAL_VALIDATOR_AUTH_POLICIES_FILE
+              value: /etc/portal-validator/auth-policies/auth-policies.json
+            {{- end }}
+            {{- if .Values.readOnlyPolicyConfigMap }}
+            - name: PORTAL_VALIDATOR_READ_ONLY_POLICY_FILE
+              value: /etc/portal-validator/read-only/read-only.json
+            {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          startupProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 36
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 15
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: dashboard-users
+              mountPath: /etc/portal-validator/auth
+              readOnly: true
+            {{- if .Values.monitoring.configMap }}
+            - name: schedules
+              mountPath: /etc/portal-validator/schedules
+              readOnly: true
+            - name: history
+              mountPath: /history
+            {{- end }}
+            {{- if .Values.monitoring.profilesConfigMap }}
+            - name: monitoring-profiles
+              mountPath: /etc/portal-validator/monitoring
+              readOnly: true
+            {{- end }}
+            - name: runtime-tmp
+              mountPath: /tmp
+            - name: managed-ca
+              mountPath: /etc/portal-validator/certs
+              readOnly: true
+            - name: enterprise-ca
+              mountPath: /etc/portal-validator/enterprise
+              readOnly: true
+            {{- if .Values.sessionsSecret }}
+            - name: sessions
+              mountPath: /auth
+              readOnly: true
+            {{- end }}
+            {{- if .Values.authPoliciesConfigMap }}
+            - name: auth-policies
+              mountPath: /etc/portal-validator/auth-policies
+              readOnly: true
+            {{- end }}
+            {{- if .Values.readOnlyPolicyConfigMap }}
+            - name: read-only-policy
+              mountPath: /etc/portal-validator/read-only
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: dashboard-users
+          secret:
+            secretName: {{ .Values.dashboard.usersSecret | quote }}
+            defaultMode: 0440
+            items: [{key: users.json, path: users.json}]
+        {{- if .Values.monitoring.configMap }}
+        - name: schedules
+          configMap:
+            name: {{ .Values.monitoring.configMap | quote }}
+            items: [{key: monitors.json, path: monitors.json}]
+        - name: history
+          persistentVolumeClaim:
+            claimName: {{ .Values.monitoring.existingClaim | quote }}
+        {{- end }}
+        {{- if .Values.monitoring.profilesConfigMap }}
+        - name: monitoring-profiles
+          configMap:
+            name: {{ .Values.monitoring.profilesConfigMap | quote }}
+            items: [{key: profiles.json, path: profiles.json}]
+        {{- end }}
+        - name: runtime-tmp
+          emptyDir:
+            sizeLimit: {{ .Values.tmpSizeLimit | quote }}
+        - name: managed-ca
+          configMap:
+            name: {{ include "portal-validator.bundleName" . | quote }}
+            items:
+              - key: ca-bundle.crt
+                path: ca-bundle.crt
+        - name: enterprise-ca
+          configMap:
+            name: {{ .Values.trust.enterpriseConfigMap | quote }}
+        {{- if .Values.sessionsSecret }}
+        - name: sessions
+          secret:
+            secretName: {{ .Values.sessionsSecret | quote }}
+            defaultMode: 0440
+        {{- end }}
+        {{- if .Values.authPoliciesConfigMap }}
+        - name: auth-policies
+          configMap:
+            name: {{ .Values.authPoliciesConfigMap | quote }}
+            items:
+              - key: auth-policies.json
+                path: auth-policies.json
+        {{- end }}
+        {{- if .Values.readOnlyPolicyConfigMap }}
+        - name: read-only-policy
+          configMap:
+            name: {{ .Values.readOnlyPolicyConfigMap | quote }}
+            items:
+              - key: read-only.json
+                path: read-only.json
+        {{- end }}

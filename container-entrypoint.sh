@@ -19,6 +19,8 @@ export PORTAL_VALIDATOR_TRUST_STATUS
 export SSL_CERT_FILE="$RUNTIME_CA_BUNDLE"
 export REQUESTS_CA_BUNDLE="$RUNTIME_CA_BUNDLE"
 export CURL_CA_BUNDLE="$RUNTIME_CA_BUNDLE"
+# Firefox/WebKit guarded transfers run through Playwright's Node driver.
+export NODE_EXTRA_CA_CERTS="$RUNTIME_CA_BUNDLE"
 
 umask 077
 mkdir -p "$HOME/.portal-validator" "$CHROMIUM_NSS_DB"
@@ -27,4 +29,9 @@ echo "Initializing runtime CA bundle and Chromium NSS trust"
 python -m app.trust initialize
 echo "Runtime CA bundle and Chromium NSS trust initialization completed"
 
+# Chromium grandchildren can outlive their browser and become orphans.
+# Keep one init at PID 1. An external init already provides this when present.
+if [ "$$" = 1 ]; then
+    exec tini -- "$@"
+fi
 exec "$@"

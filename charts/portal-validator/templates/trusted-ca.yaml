@@ -1,0 +1,13 @@
+{{- if .Values.trust.injectOpenShiftBundle }}
+{{- if has (include "portal-validator.bundleName" .) (list .Values.trust.enterpriseConfigMap .Values.authPoliciesConfigMap .Values.readOnlyPolicyConfigMap) }}
+{{- fail "The OpenShift-injected bundle must be separate from the enterprise CA and policy ConfigMaps." }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "portal-validator.bundleName" . | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "portal-validator.labels" . | nindent 4 }}
+    config.openshift.io/inject-trusted-cabundle: "true"
+{{- end }}

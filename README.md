@@ -1,6 +1,247 @@
 # Portal Validator
 
-Portal Validator 1.13.12 is a read-only browser health validator with optional authentication for public,
+## Portal Validator 1.13.15.6-patched
+
+The production release runs headless Chromium 159.0.8154.112 on Linux AMD64.
+It checks authorized websites and endpoints, reports access restrictions separately
+from application failures and keeps monitoring history with a single writer.
+
+[Download the release](https://github.com/krishnamanaiducloud/portal-validator/releases/tag/v1.13.15.6-patched) ·
+[Install and verify](docs/installation.md) · [Changelog](CHANGELOG.md)
+
+```sh
+docker pull --platform linux/amd64 docker.io/mohankrishna999/portal-validator@sha256:6d35be34cdfcc503cbabdcd842395283ba0057dc3f16478833e98e75c46f80ab
+```
+
+## Supported platforms
+
+| Browser or environment | Status for this release | Validated scope |
+| --- | --- | --- |
+| Linux AMD64, Chromium 159.0.8154.112 | Production | Hardened container, secure dashboard and API, configured monitoring. Verified with Docker under WSL2 and a local Kind cluster. |
+| Windows Chrome 159, Edge 159, Brave with Chromium 159 | Companion only | User-initiated delivery from temporary profiles to a paired dashboard on controlled pages. |
+| WSL development environment | Experimental | Playwright 1.66.1 with Chromium 161, Firefox 162 and WebKit 27.2. Separate from the production image. |
+| Native Firefox 162, Opera 142 and Vivaldi 8.3 | Experimental | Limited local companion checks. Automated Vivaldi navigation is excluded. |
+| Native Safari, ARM64, OpenShift rollout, debug service and retired multi-engine image | Unsupported | Outside this release. WebKit tests do not qualify Safari. Emulation does not qualify native ARM64. |
+
+## Known limitations
+
+- An authorized companion observation covers one view. It cannot convert a blocked
+  scan into a pass or establish site availability. Udemy had no permitted session
+  for the final review. The previous homepage check validated 0 of 1 pages.
+  Current content coverage remains unknown.
+- Host standby interrupted an earlier image's endurance run after 148 complete
+  batches. Neither 24-hour load nor 72-hour stability was established. This
+  release makes no long-term memory or high-availability guarantee.
+- The unpacked companion requires a user action and the paired dashboard in
+  the same profile. It has no browser-store signature. Only the production
+  container and chart are intended for service deployment.
+
+## Choose a validation mode
+
+- **Dashboard scan** checks an authorized target on demand. Expand **Browser & independent checks**
+  to add [HTTP, API, JSON, DOM or timing assertions](docs/assertions.md).
+- **[Real User Browser](docs/real-user.md)** runs an isolated headed or headless journey.
+  Run `python -m app.journeys --list-browsers` on the workstation, then select an installed
+  product. Interactive sign-in requires a visible browser. For an existing session use
+  the [browser companion](companion/README.md). Pair it once to send user-initiated
+  observations to a dashboard tab. Local observations stay separate from scan coverage.
+- **[Continuous synthetic monitoring](docs/synthetic-monitoring.md)** runs operator-approved,
+  read-only checks on a schedule, persists availability and incident history, and reports
+  individual endpoint results. It is disabled until configured.
+
+For a shared deployment, configure [dashboard roles and network boundaries](docs/auth.md).
+Direct application starts remain open by default for isolated development.
+The [Helm chart](charts/portal-validator/README.md) requires credentials.
+
+## Check a website or internal portal from this source tree
+
+1. Enter a hostname or an HTTP(S) URL and leave **Routes & navigation** enabled.
+   Bare names use HTTPS. For an approved private network, enable **Allow approved
+   private network destinations** and run the validator where the host resolves
+   and is reachable. Choose the site's authorized authentication method if required.
+2. Under **Additional pages**, optionally include the site's public `/sitemap.xml`
+   or enter paths and URLs that are missing from navigation, one per line.
+   These sources run only after the landing page is accessible. Relative paths
+   resolve against the final landing URL. Add other authorized hosts explicitly.
+3. Set limits appropriate for the site. Defaults are 500 pages and views, 10
+   levels deep and 30 minutes overall. Run validation, then select **Failed**,
+   **Blocked**, **Warnings** or **Unverified** to review the affected URLs.
+   Search by URL or HTTP status and use **Inspect** for details.
+
+| Page outcome | Meaning |
+| --- | --- |
+| Passed | The rendered page passed the configured checks. Missing security headers alone do not prevent a pass: they are site-wide advice, still listed on each page and in `security_recommendations`. |
+| Warnings | The page loaded with a problem of its own, such as an uncaught script error, a broken image or script, or a failed optional API call. The reason names the most telling one. |
+| Failed | A check failed, such as HTTP 404 or 500, a TLS error, a blank screen or a missing-page message returned with HTTP 200. A loaded page that stays empty for `blank_page_grace_ms` (default 3000) is reported as `BLANK_PAGE` without waiting for the route timeout. |
+| Blocked | Access, sign-in or an automated-browser challenge prevented validation. |
+| Unverified | The page could not be verified, including pages skipped because a limit was reached. |
+| Out of scope | The link points outside the approved crawl hosts. |
+
+The JSON download includes `summary.page_outcomes` and a `page_outcome` and
+`page_outcome_reason` on each `route_inventory` entry. If the starting page
+cannot be validated, `start_page` records the outcome separately and there
+are zero validated application routes. If the starting page does not answer
+in time during a scan without sign-in, the report keeps the
+`AUTHENTICATION_TIMEOUT` category for compatibility, but the advice and the
+dashboard describe it as a site timeout.
+
+### Read the independent checks
+
+Open **Browser & independent checks** to choose an engine and tune probes.
+The [browser guide](docs/browser-comparison.md) covers scanner inventory, fallback,
+same-target comparisons, browser identity and platform-specific limits.
+The JSON report includes `checks` and `health_metrics`. When a challenge stops
+page discovery, the scan can finish as `PARTIAL` with useful network evidence.
+
+| Metric | What it measures |
+| --- | --- |
+| Connectivity | DNS, TCP, verified TLS for HTTPS and an anonymous HTTP response. Even a 403 proves the server answered. |
+| Application health | Tested pages and any configured health endpoint. A challenge alone leaves this `UNKNOWN`. |
+| Content accessibility | Counts of accessible, blocked and unverified views. A successful health endpoint cannot make a blocked view accessible. |
+| Validation coverage | Tested passes, warnings and application failures divided by known in-scope views. Skipped pages, blocked views and transport failures receive no credit. Total site coverage stays unknown. |
+
+The anonymous probe records each allowed redirect and its status. HTTP 301 is a
+permanent redirect and 302 is temporary. HTTP 401 requires authentication,
+403 is forbidden, 404 is missing, 429 is rate limited and 5xx is a server error.
+A [Cloudflare challenge header](https://developers.cloudflare.com/cloudflare-challenges/challenge-types/challenge-pages/detect-response/)
+(`cf-mitigated: challenge`) takes precedence, even on a 200. The validator also
+checks for interstitial content. A normal 200 still needs page readiness checks.
+
+The optional status check uses [Udemy's public status feed](https://status.udemy.com/api/v2/status.json)
+for `udemy.com` and `www.udemy.com`. A successful fetch and the provider's incident
+indicator are separate. Neither changes page verdicts. Disable it with
+`check_service_status: false`. Other sites can use an operator-configured
+HTTPS Statuspage feed.
+
+The API defaults to `browser_engine` = `chromium`, `probe_timeout_ms` = 5000
+(250–60000), `probe_retries` = 1 (0–3) and `min_request_interval_ms` = 250
+(0–60000). Retries cover transient probe transport errors. HTTP responses,
+including 429 and challenges, trigger no probe retries. The interval spaces
+probe and main-document starts per host within one worker. It does not throttle
+every asset or coordinate replicas. The scan deadline also bounds these checks.
+The anonymous probe follows at most `max_redirects` hops, capped at 20.
+
+### Validate an authorized protected site
+
+For a view already open in your own browser, use the
+[browser companion](companion/README.md). Its observation stays local,
+applies only to the active view and adds no server scan coverage.
+
+For recurring operator-approved scans, mount a read-only JSON file, set
+`MONITORING_PROFILES_FILE` to its path and supply the referenced environment
+variable through the validator's secret store. This example uses a fictional site.
+
+```json
+{
+  "courses": {
+    "origin": "https://courses.example.org",
+    "header_env": {"X-Monitor-Token": "COURSES_MONITOR_TOKEN"},
+    "readiness_selector": "main[data-ready]",
+    "health_path": "/health",
+    "status_url": "https://status.example.org/api/v2/status.json"
+  }
+}
+```
+
+Choose **No authentication** and enter `courses` in **Monitoring profile**, or
+submit `{"target":"https://courses.example.org/","monitoring_profile":"courses"}`.
+Enable [dashboard authentication and access controls](docs/auth.md) before
+mounting profiles. Secure mode restricts profile use to administrators.
+In legacy mode anyone with access can request a configured profile by name.
+Use a read-only identity. Its headers
+are limited to the exact HTTPS origin, including the port. Redirects from
+that origin to another origin are denied. Anonymous probes and status feeds
+receive no profile headers. Each field after `origin` is optional.
+
+The health check makes one GET without redirects. A complete 200 JSON response
+with `status` set to `ok`, `up` or `healthy` passes. A 5xx or explicit `down`,
+`unhealthy` or `error` fails. Denials, challenges and ambiguous bodies leave
+the endpoint unverified. See the [isolated WAF test](tests/waf_lab/README.md).
+
+### Large public websites and CDNs
+
+Sites can serve a challenge to some clients and allow others. A CDN name or a
+403 alone does not identify a challenge. The validator records restricted access
+and leaves protected content untested.
+
+Page assets are loaded as follows. Pages themselves are only crawled within the
+approved hosts, and every asset request is read-only (GET/HEAD) and still passes the
+port and private-network policy.
+
+| Asset host | Default | Setting |
+| --- | --- | --- |
+| The scanned host and approved portal hosts | Loaded | — |
+| The site's own domain, such as `images.cdn.edx.org` for `www.edx.org` | Loaded | `same_site_resources` |
+| Hosts listed in *Resource hosts* | Loaded | `resource_hosts` |
+| Any other domain: a CDN such as `cloudfront.net` or `udemycdn.com`, fonts, analytics | Blocked | **Load third-party resources** (`allow_third_party_resources`) |
+
+Many public sites need their third-party CDN to work at all: with it blocked,
+Coursera's tabs and menus do not respond. Enable **Load third-party resources**
+for such sites. A blocked asset is recorded as `blocked_by_validator`, and Chrome's
+console echo of that block is not counted as a console error of the page.
+
+Tabs and menus on such sites are handled as follows:
+- A tab whose `aria-controls` names an element that does not exist is accepted
+  when it becomes selected and the page content changes. A tab that changes
+  nothing still fails.
+- A tab that an earlier activation removed (a list that exists only while another
+  tab is selected) is found again by reloading its page once.
+- A menu button covered by an overlay such as a cookie banner is skipped after
+  2 seconds and counted as unresolved. The validator never accepts or dismisses
+  consent banners.
+
+The crawler can check only discoverable pages within its configured scope,
+session and budgets. A complete queue cannot prove that an unlinked page exists
+or that all user roles were tested. Review coverage before relying on the results.
+
+## Helm installation
+
+Prepare the credential Secret, trusted CA ConfigMaps and private namespace
+using the [installation guide](docs/installation.md). The signed package
+defaults to an offline image. Use both overrides below for Docker Hub.
+
+```sh
+helm upgrade --install portal-validator oci://registry-1.docker.io/mohankrishna999/portal-validator-helm \
+  --version 1.13.16 --namespace portal-validator \
+  --set-string image.repository=docker.io/mohankrishna999/portal-validator \
+  --set-string image.pullPolicy=IfNotPresent --wait --timeout 5m
+```
+
+## Docker Hub release on December 23, 2026
+
+The Linux amd64 images below are the previously published builds. They predate the current access controls.
+
+| Image | SHA-256 digest |
+| --- | --- |
+| `mohankrishna999/portal-validator:1.13.15.5-patched` | `1ac08bb564f0859b0d116d6d294b816833c62d1fb41b3ce0c3f23a5c6f2137b1` |
+| `mohankrishna999/portal-validator:1.13.15.5-patched-debug` | `81e8beece8ad6d9be430b5ea02001e9cbdc05565f657f69cff9de976c3b3c146` |
+
+**Avoid both `1.13.15.4-patched` variants.** A later SQLite change removed a
+runtime check in the initial backport. Both replacements include the restored
+FTS5 guard and 12 other upstream changes in `3.55.0_p2-r0`. The prior
+`1.13.15.3-patched` pair remains available for emergency rollback with known
+findings of **16/51/51/59** per variant.
+
+Both replacement images returned **0/0/0/0**. The 1,236 tests passed, including
+the popup test synchronized with Chromium's hash-change event. Both variants
+passed strict TLS hostname, cookie, health, log-redaction and shutdown checks
+under a read-only filesystem and an arbitrary UID with Chrome 159.0.8154.112.
+The earlier OpenVEX statement for CVE-2026-19552 remains withdrawn. A trusted
+CA bundle alone does not verify the server's hostname.
+
+Counts cover Trivy, Grype on the image, Grype on the Syft SBOM and Grype on all layers, in that order.
+
+<!-- image-review-2026-12-18 -->
+## Earlier builds from December 18, 2026
+
+- Local only `mohankrishna999/portal-validator:1.13.15.4-patched` at `sha256:ce89957fc56376a54eb719a9c6120302ea3afd98e03fe9431852462b9563d36f` with 0/7/7/11 matches.
+- Local only `mohankrishna999/portal-validator:1.13.15.4-patched-debug` at `sha256:8520b56f7e5aeef4dae8b5b850b67684e79403525bd4d879b241975a1b0c9776` with 0/7/7/11 matches.
+
+Chrome and headless shell 159.0.8154.112 and Playwright Node 26.15.1 passed browser rendering, CA hostname verification, cookie and health checks in both builds. Python and glibc matches block publication. Counts are Trivy image, Grype image, Grype on the Syft SBOM and Grype all layers, in that order. No new image was pushed.
+<!-- end image-review-2026-12-18 -->
+
+
+Portal Validator is a read-only browser health validator with optional authentication for public,
 private, and authenticated portals. It follows real browser redirects,
 classifies authentication outcomes, crawls a controlled portal scope, and
 reports load, TLS, HTTP, console, resource, performance, and security-header
@@ -49,7 +290,8 @@ Browser navigation and crawling intentionally have different boundaries:
   `Include subdomains` expands the primary boundary using DNS-label matching;
   external links are reported but not crawled.
 - Route identities use a configurable query policy and always remove tracking
-  and authentication parameters to prevent ID/pagination loops and report leaks.
+  and known authentication parameters. Use an allowlist on sites with unbounded
+  search, sorting or pagination combinations.
 - Optional resource hosts allow only subresources, not recursive crawling.
 - Scan-supplied Basic, bearer, and custom-header credentials default to the
   exact target host and are sent to another portal/API host only when that host
@@ -62,7 +304,9 @@ Browser navigation and crawling intentionally have different boundaries:
   SSO form POSTs are handled separately: they are allowed only inside a detected
   authentication chain and every new destination still passes the network/SSRF
   policy.
-- Only ports 80, 443, 8080, and 8443 are accepted.
+- Only ports 80, 443, 8080, and 8443 are accepted by default. For internal
+  portals on other ports, the operator sets `ADDITIONAL_ALLOWED_PORTS`
+  (comma-separated, for example `3000,8000,9443`) in the validator's environment.
 
 ### Navigation outcomes
 
@@ -351,11 +595,9 @@ reported as `SESSION_EXPIRED`, `AUTH_REQUIRED`, or `MFA_REQUIRED`. Pod-local
 state is intentionally ephemeral, so the mounted Secret remains the bootstrap
 source after a rollout.
 
-Run this service only for systems you are authorized to validate. The application
-has no built-in multi-tenant authentication or per-profile ownership enforcement;
-protect the entire UI and API with platform authentication and authorization,
-restrict ingress and mounted profile/policy access, and separate deployments
-where users must not share that trust boundary.
+Run this service only for systems you are authorized to validate. Enable
+[secure mode](docs/auth.md) and restrict ingress. Administrators share access
+to all mounted profiles. Use separate deployments for separate trust boundaries.
 
 ## Enterprise CA trust
 
@@ -402,54 +644,23 @@ Relevant environment variables:
 
 ## Images
 
-The multi-stage production image uses a digest-pinned Chainguard Python builder
-and a digest-pinned Wolfi runtime. Only the application virtualenv, Playwright
-1.65.0 Chromium 158 under `/ms-playwright`, and required runtime libraries
-are shipped. Compiler/download tools, a second system browser, and package caches
-stay outside the final image. Browser permissions are set before copying to avoid
-duplicating the browser layer. A build-time check verifies the expected executable
-and launches Chromium in the final runtime. The runtime retains `certutil` and
-runs as UID/GID 10001 while supporting an arbitrary OpenShift UID.
+The Linux AMD64 release uses Playwright for Python 1.65.1 and a single
+Chromium 159.0.8154.112 payload. The production image runs as UID/GID 10001.
+The build verifies browser launch and checks the runtime files against a
+generated hash manifest. The signed build inputs came from the validated
+working tree before the release commit. An unverified Git revision in
+diagnostics reflects that build history.
 
-The Python API remains on the current PyPI release, Playwright 1.64.1. Its
-browser payload is upgraded from Chromium 156 to the official Playwright 1.65.0
-Chromium 158.0.8127.18 payload published on npm. The build launches that browser
-through the Python driver and verifies the exact version twice, and the release
-smoke suite repeats the check. This removes the stale Google Chrome CPE match
-without shipping a second browser or changing the application API.
-
-Build versioned tags only:
-
-Record `VCS_REF` only for a clean, reviewed, committed source tree. For an
-authorized uncommitted snapshot, omit it rather than labeling new code with an
-older commit; diagnostics intentionally remain `UNVERIFIED` while still checking
-runtime files against the image's generated hash manifest.
-
-```bash
-docker build --build-arg VCS_REF="$(git rev-parse HEAD)" \
-  --build-arg BUILD_TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-  -t mohankrishna999/portal-validator:1.13.12 .
-docker build -f Dockerfile-debug \
-  --build-arg PRODUCTION_IMAGE=mohankrishna999/portal-validator:1.13.12 \
-  -t mohankrishna999/portal-validator:1.13.12-debug .
-```
-
-The debug image incrementally adds `debugpy`, test tools, hot reload, and port
-5678 to the production virtualenv, rather than copying a second virtualenv.
-It inherits the same browser and trust initialization as production.
-
-For a local run, mount a complete managed bundle and approved corporate CA
-directory:
-
-```bash
-docker run --rm -p 8080:8080 \
-  --read-only --tmpfs /tmp:rw,nosuid,size=512m \
-  -v ./ca-bundle.crt:/etc/portal-validator/certs/ca-bundle.crt:ro \
-  -v ./corporate-cas:/etc/portal-validator/zscaler:ro \
-  mohankrishna999/portal-validator:1.13.12
-```
+Use the [digest-pinned distribution](docs/installation.md) for deployment.
+The debug Dockerfile remains available for isolated development only.
 
 ## OpenShift
+
+OpenShift rollout is outside the qualified release scope. This example uses a
+preloaded AMD64 image and creates no external Route. Preload the referenced manifest on the intended node and provide the
+`portal-validator-users` Secret with a `users.json` key as described in the
+[access guide](docs/auth.md). A pre-existing Route or permissive network
+policy must be reviewed separately. Applying this manifest will not remove it.
 
 `openshift/deployment.yaml` creates an injection-labeled
 `portal-validator-trusted-ca` ConfigMap for the managed bundle. It mounts that
@@ -499,10 +710,58 @@ PY
 
 ```bash
 python -m pip install -r requirements.txt -r requirements-dev.txt
+python -m pip install --upgrade playwright==1.66.1
+python -m pip check
+python -m playwright install chromium firefox webkit
 python -m pytest -q
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8080 --no-proxy-headers --no-access-log
 ```
 
+Open [the local dashboard](http://127.0.0.1:8080/). This development command
+defaults to unauthenticated loopback access. See [secure mode](docs/auth.md)
+for accounts, roles, network controls and audit logs.
+
+For local multi-engine testing, complete the Playwright upgrade before installing browsers.
+The older wheel in the container build inputs embeds Node 26.13.1. The production Dockerfile
+replaces that binary with Node 26.15.1 and installs its own pinned Chromium build.
+The desktop upgrade also replaces Firefox 159. Keep these installations separate.
+
+The hardened production and debug images ship Chromium. A missing engine
+reports `BROWSER_UNAVAILABLE` and leaves the other checks running. For local
+multi-engine tests install the browsers above in an isolated development environment.
+The [retired integration image](security/release-images.json) is excluded from
+builds and deployments. Firefox and WebKit buffer intercepted
+responses to inspect redirects. They refuse POST replays, unsolicited document
+redirects and cross-origin subresource redirects. WebKit can hide cookies at
+interception time. Use Chromium or Firefox when API calls need those cookies.
+
 ### Asynchronous scan API
+
+Example request body for `POST /api/scans`
+
+```json
+{
+  "target": "https://www.example.org/",
+  "check_links": true,
+  "include_sitemap": true,
+  "start_urls": ["/help", "/catalog?page=2"],
+  "max_pages": 500,
+  "max_depth": 10,
+  "total_timeout_ms": 1800000
+}
+```
+
+`start_urls` accepts up to 10,000 entries. These pages and sitemap entries
+start at depth one and follow the normal read-only page validation rules.
+`include_sitemap` defaults to false. When enabled, discovery requests
+`/sitemap.xml` without credentials or cookies and follows same-origin XML or
+gzip XML index entries. Sitemap requests check DNS, destination policy and TLS,
+and do not follow HTTP redirects. Limits are 32 sitemap documents, 4 MiB per
+document before and after decompression, 50,000 unique page locations and the
+landing page's discovery budget. `sitemap.urls_discovered` counts unique
+locations before page and scope filtering. Unavailable or incomplete sitemap
+discovery limits coverage while normal links are still checked. Use explicit
+paths for pages listed only in protected or nonstandard sitemaps.
 
 The UI does not keep a long-running request open through the OpenShift router.
 It creates a scan with `POST /api/scans`, polls `GET /api/scans/{scan_id}`, and
@@ -544,11 +803,11 @@ distinct routes. A failed validation also includes `failure_dimension`,
 HTTP status as independent evidence. Client-only transitions display
 `N/A (SPA)` rather than fabricating an HTTP response.
 
-The default query policy ignores ordinary document query parameters but retains
-non-sensitive SPA fragment parameters: `#/workspace?view=reports` and
-`#/workspace?view=activity` remain different destinations. Authentication and
-tracking parameters are always excluded. The explicit parameter allowlist also
-applies to fragment parameters. Same-document routes retain their source
+The default `query_parameter_policy` is `preserve`, so `/course?id=1` and
+`/course?id=2` are checked separately. Use `ignore` to collapse ordinary
+document queries or `allowlist` with `allowed_query_parameters` to keep selected
+names. Known authentication and tracking parameters are excluded. SPA fragment
+parameters remain distinct unless excluded by the allowlist. Same-document routes retain their source
 document; if another queued destination replaces it, the source is restored
 through the existing guarded navigation before activating the SPA route.
 
@@ -559,9 +818,8 @@ Coverage describes observed reachable scope, never proof of all application
 routes or APIs. Unresolved navigation controls prevent complete observed
 coverage. `route_inventory` includes both validated results and evidenced
 unvisited routes with explicit limit/coverage reasons; `results` remains the
-validation-only stream for compatibility. The default maximum is 50 routes; the
-request-scoped `max_pages` value may be raised to a bounded maximum of 1,500
-routes and limits routes actually validated rather than routes discovered.
+validation-only stream for compatibility. The default `max_pages` of 500
+limits the number of visited routes. Discovery can identify additional routes.
 Terminal counters follow `discovered = validated +
 not_tested + skipped`; unexecuted routes carry an explicit reason. Summary cards
 drill into route, API, resource, security, and coverage evidence.

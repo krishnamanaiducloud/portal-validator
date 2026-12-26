@@ -1,0 +1,14 @@
+{
+  "platform": "linux/amd64",
+  "allowed_build_files": ["Dockerfile", "Dockerfile-debug"],
+  "production_browser": "chromium",
+  "excluded": [
+    {
+      "image": "portal-validator:local-engines",
+      "image_id": "sha256:f57af1f07b5135e9bb307e75f36a90112649aea1527d03323d1293c143ed448b",
+      "base_digest": "sha256:0ab41a37431309d72b7a26f40ef1fdb464a62740196b2143965a2f59dc090409",
+      "reason": "Retired 2026-12-25 after 52 critical Grype matches. Do not build, deploy or publish this image or promote its layers.",
+      "raw_grype_critical": 52
+    }
+  ]
+}

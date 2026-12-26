@@ -593,6 +593,7 @@ async def settle_authentication_navigation(
     flow_active: bool = False,
     status: int | None = None,
     current_status: Callable[[], int | None] | None = None,
+    challenge_observed: Callable[[], bool] | None = None,
     is_approved_authentication_host: Callable[[str], bool] | None = None,
     application_ready: Callable[[Any], Awaitable[bool]] | None = None,
     application_readiness_timeout_ms: int | None = None,
@@ -726,6 +727,8 @@ async def settle_authentication_navigation(
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 raise AuthenticationObservationCancelled
+            if challenge_observed and challenge_observed():
+                return result("CHALLENGE_REQUIRED")
             document_changed.clear()
             attempt_url, attempt_generation = page.url, document_generation
             try:
@@ -806,18 +809,19 @@ def classify_authentication(
     password_form: bool = False,
     mfa_form: bool = False,
     access_restricted: bool = False,
+    challenge_detected: bool = False,
 ) -> str:
     auth_surface = password_form or auth_protocol_signal(final_url, boundary_only=target_in_scope)
     if error_classification:
         if error_classification == "TIMEOUT" and auth_surface:
             return "AUTH_TIMEOUT"
         return error_classification
-    if status == 401:
-        return "AUTH_REQUIRED" if authentication_mode == "none" else "AUTH_FAILED"
-    if status in {403, 429, 503} and browser_challenge_signal(final_url):
+    if challenge_detected or (status in {403, 429, 503} and browser_challenge_signal(final_url)):
         # Bot protection challenged the automated browser. It is never
         # bypassed and is not an authentication outcome.
         return "CHALLENGE_REQUIRED"
+    if status == 401:
+        return "AUTH_REQUIRED" if authentication_mode == "none" else "AUTH_FAILED"
     if status in {403, 429} or access_restricted:
         return "ACCESS_RESTRICTED"
     if mfa_form:

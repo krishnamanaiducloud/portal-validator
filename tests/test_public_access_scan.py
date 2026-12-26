@@ -146,7 +146,10 @@ async def test_access_barriers_are_not_login_requirements_or_application_health(
     await require_browser()
     origin, handler = public_access_site
     report = await execute_scan(scan_request(origin + path))
-    assert report["scan_status"] == "FAILED"
+    assert report["scan_status"] == "PARTIAL"
+    assert report["authentication_status"] == "NOT_TESTED"
+    assert report["checks"]["browser"]["classification"] == ("FORBIDDEN" if status == 403 else "RATE_LIMITED")
+    assert report["health_metrics"]["application_health"]["status"] == "UNKNOWN"
     assert report["authentication_error"]["http_status"] == status
     assert report["authentication_error"]["category"] == "ACCESS_RESTRICTED"
     assert report["results"] == report["route_inventory"] == []
@@ -161,8 +164,9 @@ async def test_real_unauthorized_document_still_requires_authentication(public_a
     await require_browser()
     origin, _handler = public_access_site
     report = await execute_scan(scan_request(origin + "/protected"))
-    assert report["scan_status"] == "FAILED"
-    assert report["authentication_error"]["category"] == "AUTHENTICATION_FAILED"
+    assert report["scan_status"] == "PARTIAL"
+    assert report["authentication_error"]["category"] == "AUTHENTICATION_REQUIRED"
+    assert report["checks"]["browser"]["classification"] == "AUTHENTICATION_REQUIRED"
     assert report["authentication_error"]["http_status"] == 401
     assert report["results"] == report["route_inventory"] == []
     assert report["coverage"]["discovery_status"] == "NOT_STARTED"

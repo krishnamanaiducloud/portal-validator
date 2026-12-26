@@ -255,7 +255,7 @@ def build_resource_report(
             "failure_types": failure_types,
             "failure_reason": (
                 "VALIDATOR_POLICY_BLOCK" if blocked else
-                f"HTTP_{status}" if isinstance(status, int) and not isinstance(status, bool) and 400 <= status < 600 else
+                f"HTTP_{status}" if failed and isinstance(status, int) and not isinstance(status, bool) and 400 <= status < 600 else
                 incomplete_reason if incomplete_reason else
                 failure_types[0] if failure_types else None
             ),

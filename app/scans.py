@@ -113,6 +113,9 @@ class ScanJob:
     task: asyncio.Task[None] | None = field(default=None, repr=False)
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     _started_monotonic: float | None = field(default=None, repr=False)
+    # Dashboard owner is an authorization boundary, never report metadata.
+    owner: str | None = field(default=None, repr=False)
+    comparison_scope: bytes | None = field(default=None, repr=False)
 
     def update(self, state: str | None = None, **values: Any) -> None:
         if state is not None:

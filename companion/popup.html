@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Portal Validator</title>
+  <link rel="stylesheet" href="popup.css">
+  <script defer src="handoff.js"></script>
+  <script defer src="popup.js"></script>
+</head>
+<body>
+  <h1>Portal Validator</h1>
+  <p>Check one view after it loads. Sign in normally if needed.</p>
+  <form id="check">
+    <label for="marker">Visible CSS selector <span>(optional)</span></label>
+    <input type="text" id="marker" maxlength="200" autocomplete="off" spellcheck="false" placeholder="e.g. main [data-ready]">
+    <label class="consent"><input type="checkbox" id="site"> Include the HTTPS hostname in this local snapshot</label>
+    <label class="consent" id="send-option" hidden><input type="checkbox" id="send"><span id="destination"></span></label>
+    <button type="submit">Validate this tab</button>
+  </form>
+  <p id="result" role="status" aria-live="polite"></p>
+  <p id="delivery" role="status" aria-live="polite"></p>
+  <section id="evidence" hidden>
+    <p id="status"></p>
+    <p id="summary"></p>
+    <details>
+      <summary>Review local JSON</summary>
+      <pre id="report" tabindex="0"></pre>
+      <a id="save" download="portal-observation.json">Save observation JSON</a>
+      <p>Open <strong>Import a browser observation</strong> on the dashboard to view this file locally.</p>
+    </details>
+    <p>This snapshot covers one view. Other pages, backend health and response headers remain unverified.</p>
+  </section>
+  <section id="handoff" aria-label="Dashboard pairing">
+    <p id="connection" role="status">Local checks are available without pairing.</p>
+    <button id="unpair" class="secondary" type="button" hidden>Disconnect dashboard</button>
+    <div id="setup" hidden>
+      <p>Only approve your trusted Portal Validator dashboard. For 30 minutes, checks can automatically send summaries to this tab. Review the exact destination first.</p>
+      <strong id="origin"></strong>
+      <button id="pair" class="secondary" type="button">Pair this dashboard</button>
+    </div>
+  </section>
+</body>
+</html>

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Protected learning portal</title>
+  <link rel="icon" href="data:,">
+</head>
+<body>
+  <nav><a href="/">Home</a> <a href="/reports">Reports</a> <a href="/courses">Courses</a></nav>
+  <main aria-busy="true"></main>
+  <script>
+    (async () => {
+      const section = {"/": "Dashboard", "/reports": "Progress reports", "/courses": "Course library"}[location.pathname];
+      const summary = await fetch("/api/summary");
+      if (!summary.ok) return;
+      const {count} = await summary.json();
+      if (!Number.isInteger(count)) return;
+      document.title = section;
+      const main = document.querySelector("main");
+      main.innerHTML = "<h1></h1><p></p>";
+      main.querySelector("h1").textContent = section;
+      main.querySelector("p").textContent = "Your learning plan has " + count + " active courses.";
+      main.id = "app-ready";
+      main.removeAttribute("aria-busy");
+    })();
+  </script>
+</body>
+</html>

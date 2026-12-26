@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from app.network import safe_api_identity
+from app.network import api_challenged, safe_api_identity
 from app.reporting import finding
 from app.discovery import NAVIGATION_DOM_HELPERS, evaluate_dom, retry_dom_operation
 
@@ -16,6 +16,7 @@ RENDER_HEALTH_SCRIPT = r"""
 ({viewControl} = {}) => {
   /* NAVIGATION_DOM_HELPERS */
   let body = document.body;
+  let danglingPanel = false;
   if (viewControl?.kind === 'panel') {
     const controls = navigationRoots().flatMap(root => Array.from(root.querySelectorAll(viewSelector)))
       .filter(element => {
@@ -30,9 +31,17 @@ RENDER_HEALTH_SCRIPT = r"""
     const panel = control && controlledPanel(control);
     body = panel && control.getRootNode().querySelector('#' + CSS.escape(panel));
     if (body && !visibleControl(body)) body = null;
+    // A selected tab whose aria-controls names an element that does not exist
+    // anywhere (a dangling reference) updates the page itself: inspect the document.
+    if (control && panel && !body && !control.getRootNode().querySelector('#' + CSS.escape(panel)) &&
+        control.getAttribute('aria-selected') === 'true') {
+      body = document.body;
+      danglingPanel = true;
+    }
   }
-  const roots = body ? [viewControl?.kind === 'panel' ? body : document] : [];
-  if (viewControl?.kind === 'panel' && body?.shadowRoot) roots.push(body.shadowRoot);
+  const panelScoped = viewControl?.kind === 'panel' && !danglingPanel;
+  const roots = body ? [panelScoped ? body : document] : [];
+  if (panelScoped && body?.shadowRoot) roots.push(body.shadowRoot);
   for (let index = 0; index < roots.length; index++) {
     for (const element of roots[index].querySelectorAll('*')) {
       if (element.shadowRoot) roots.push(element.shadowRoot);
@@ -78,7 +87,7 @@ RENDER_HEALTH_SCRIPT = r"""
   ]);
   // The selected panel owns its render evidence, while a challenge or visible
   // application loader elsewhere in the document still prevents readiness.
-  const healthAll = viewControl?.kind === 'panel' ? selector =>
+  const healthAll = panelScoped ? selector =>
     navigationRoots().flatMap(root => Array.from(root.querySelectorAll(selector))) : all;
   const visible = body ? all('*').filter(isVisible) : [];
   // body.innerText alone omits open component shadow trees in Chromium.
@@ -122,10 +131,11 @@ RENDER_HEALTH_SCRIPT = r"""
     busy_indicators: busy,
     challenge_indicators: challenge,
     alert_text: alertText,
+    primary_heading: (all('h1').find(isVisible)?.innerText || '').trim().slice(0, 256),
     dom_generation: activity.generation,
     document_epoch: performance.timeOrigin,
     view_scope_available: !!body,
-    view_scoped: viewControl?.kind === 'panel',
+    view_scoped: panelScoped,
   };
 }
 """.replace("/* NAVIGATION_DOM_HELPERS */", NAVIGATION_DOM_HELPERS)
@@ -137,6 +147,14 @@ ERROR_SURFACE_MARKERS = (
     "service unavailable",
     "something went wrong",
     "unexpected error",
+)
+
+# Only a page title or primary heading that identifies a missing page is
+# evidence of a soft 404. Ignore links, documentation and incidental body text.
+MISSING_PAGE_HEADING = re.compile(
+    r"^(?:(?:error\s+)?404(?:\s*[-:–—]?\s*(?:page\s+)?not found)?|page not found)"
+    r"[.?!]?(?:\s+[|–—-]\s+.+)?$",
+    re.IGNORECASE,
 )
 
 # Sampling is a bounded internal observation cadence, not an application wait
@@ -186,6 +204,9 @@ async def capture_render_health(page, *, view_control: dict[str, str] | None = N
         "visible_elements": max(0, int(result.get("visible_elements", 0))),
         "busy_indicators": max(0, int(result.get("busy_indicators", 0))),
         "challenge_indicators": max(0, int(result.get("challenge_indicators", 0))),
+        "missing_page_heading": bool(MISSING_PAGE_HEADING.fullmatch(
+            str(result.get("primary_heading") or "").strip(),
+        )),
         "alert_text": str(result.get("alert_text") or "")[:500],
         "dom_generation": max(0, int(result.get("dom_generation", 0))),
         "document_epoch": result.get("document_epoch"),
@@ -265,6 +286,7 @@ async def wait_for_render_settle(
     view_control: dict[str, str] | None = None,
     network_settle_cap_ms: int = 0,
     shell_marker_grace_ms: int = 0,
+    blank_page_grace_ms: int = 0,
 ) -> dict[str, Any]:
     """Wait for bounded DOM stability and route-scoped network quiet.
 
@@ -276,8 +298,12 @@ async def wait_for_render_settle(
     that rendered stable content but never shows the configured application
     shell condition for that long is a linked document outside the shell
     (reason ``LINKED_DOCUMENT_RENDERED``), not a page still loading.
+    With ``blank_page_grace_ms`` a completely loaded document that stays
+    empty, with no loading indicator, DOM change or network activity for that
+    long, stops waiting (reason ``EMPTY_DOCUMENT_SETTLED``): it is a blank page.
     """
     shell_marker_grace_ms = max(0, int(shell_marker_grace_ms))
+    blank_page_grace_ms = max(0, int(blank_page_grace_ms))
     network_settle_cap_ms = max(0, int(network_settle_cap_ms))
     maximum_ms = max(0, int(maximum_ms))
     settle_ms = max(0, int(settle_ms))
@@ -440,6 +466,15 @@ async def wait_for_render_settle(
                 # Background polling keeps the network busy indefinitely; the
                 # rendered view is ready, so do not spend the route budget.
                 return finish("DOM_STABLE_NETWORK_ACTIVE", now, pending, generation)
+            if (
+                blank_page_grace_ms and network_quiet and observed_minimum
+                and latest["ready_state"] == "complete"
+                and not latest["busy_indicators"] and not latest["challenge_indicators"]
+                and latest.get("configured_readiness_met", True)
+                and not meaningful_rendered_content(latest)
+                and (now - max(stable_since, network_quiet_since)) * 1000 >= blank_page_grace_ms
+            ):
+                return finish("EMPTY_DOCUMENT_SETTLED", now, pending, generation)
             if shell_marker_grace_ms and not latest.get("configured_readiness_met", True):
                 marker_free_ready = application_shell_ready({**latest, "configured_readiness_met": True})
                 if not marker_free_ready:
@@ -533,6 +568,12 @@ def assess_page_health(
             "INFO",
             "A browser challenge requires user interaction and was not bypassed.",
         ))
+    elif snapshot.get("missing_page_heading") or MISSING_PAGE_HEADING.fullmatch(str(snapshot.get("title") or "").strip()):
+        classification = "PAGE_RENDER_ERROR"
+        findings.append(finding(
+            "SOFT_404", "ERROR", "The page title or main heading says the page was not found.",
+            blocking=True,
+        ))
     elif not meaningful_rendered_content(snapshot):
         classification = "PAGE_RENDER_ERROR"
         findings.append(finding(
@@ -597,6 +638,13 @@ def api_health_findings(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "target_failure": True,
             "validator_block": False,
         }
+        if api_challenged(event):
+            findings.append(finding(
+                "API_CHALLENGE_REQUIRED", "WARNING",
+                "An access challenge prevented validation of the application API response.",
+                **{**detail, "target_failure": False},
+            ))
+            continue
         if event.get("request_canceled"):
             findings.append(finding(
                 "API_REQUEST_CANCELED", "WARNING",

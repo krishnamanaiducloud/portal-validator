@@ -154,7 +154,8 @@ def test_individual_forbidden_route_does_not_become_global_authentication_failur
     }]
     summary = aggregate_report([allowed, forbidden])
     assert summary["routes_validated"] == 2 and summary["healthy_routes"] == 1
-    assert summary["failed_pages"] == 1 and summary["auth_issues"] == 0
+    assert summary["failed_pages"] == 0 and summary["auth_issues"] == 0
+    assert summary["access_issues"] == summary["page_outcomes"]["BLOCKED"] == 1
 
 
 def test_scan_job_accepts_required_lifecycle_and_has_terminal_failed_state():

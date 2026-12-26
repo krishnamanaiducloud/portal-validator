@@ -35,7 +35,21 @@ from app.auth_policy import (
     load_authentication_policies,
 )
 from app.logging_config import LOGGER, log_event
+from app.dashboard_auth import DashboardAccessMiddleware, authorize_scan, load_dashboard_access
 from app.browser_lifecycle import BrowserLifecycle
+from app.checks import ScanChecks
+from app.assertions import AssertionList
+from app.synthetics import SyntheticService
+from app.egress import BrowserEgress
+from app.monitoring import load_monitoring_profile
+from app.probes import pace_http
+from app.response_classification import challenge_header, classify_response
+from app.browser_engines import (
+    BROWSER_ENGINES, BROWSER_PRODUCTS, BrowserEngine, BrowserProduct, PortableRedirectGuard, discover_browsers,
+    engine_for_product, launch_browser,
+)
+from app.browser_comparison import BrowserComparison, compare_reports, comparison_scope
+from app.accessibility import inspect_accessibility
 from app.discovery import (
     ActivationOutcomeError,
     DOCUMENT_NAVIGATION,
@@ -45,6 +59,7 @@ from app.discovery import (
     SAME_DOCUMENT_NAVIGATIONS,
     UI_VIEW_ACTIVATION,
     DiscoveredRoute,
+    additional_page_routes,
     evaluate_dom,
     retry_dom_operation,
     collect_route_name_evidence,
@@ -58,6 +73,7 @@ from app.discovery import (
     resolve_route_name,
     resolve_view_target,
     route_identity_fields,
+    unsafe_discovery_url,
 )
 from app.health import (
     api_health_findings,
@@ -100,6 +116,7 @@ from app.network import (
     safe_api_identity,
     summarize_post_diagnostics,
     summarize_route_api_coverage,
+    target_api_failure,
     api_timeout_init_script,
     drain_pending_api_observations,
     policy_hostname,
@@ -123,15 +140,21 @@ from app.reporting import (
     finding,
     refresh_route_api_health,
     navigation_coverage,
+    page_progress,
+    summarize_page_outcomes,
     unvisited_route_reason,
 )
+from app.sitemap import discover_sitemap
 from app.session import RuntimeSessionStore, load_refresh_config, refresh_browser_session, scope_storage_state
 from app.resources import build_resource_report, enrich_resource_timings, large_resource_findings, resource_timing_key, safe_content_type
 from app.scans import ScanAdmissionCancelled, ScanCapacityError, ScanConcurrencyLimiter, ScanJob, ScanRegistry, TERMINAL_STATES
 from app.security import (
     DestinationError,
+    redact_reflections,
+    redact_scan_secrets,
     normalized_host,
     resolve_and_validate,
+    same_site_host,
     sanitize_text,
     sanitize_url,
     validate_http_url,
@@ -150,10 +173,6 @@ SCAN_REGISTRY = ScanRegistry(maximum_jobs=max(10, int(os.getenv("MAX_SCAN_JOBS",
 ProgressCallback = Callable[..., Awaitable[None]]
 
 SAFE_READ_ONLY_METHODS = set(SAFE_HTTP_METHODS)
-DANGEROUS_PATH_WORDS = (
-    "delete", "destroy", "restart", "reboot", "deploy", "approve",
-    "terminate", "logout", "remove", "signout",
-)
 FORBIDDEN_AUTH_HEADERS = {"host", "content-length", "connection", "cookie"}
 PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 SECURITY_HEADERS = (
@@ -163,19 +182,30 @@ SECURITY_HEADERS = (
 COMMON_COUNTRY_CODE_SECOND_LEVEL_LABELS = frozenset({
     "ac", "co", "com", "edu", "gov", "net", "org",
 })
-REPORT_SCHEMA_VERSION = "2.6"
+REPORT_SCHEMA_VERSION = "2.7"
 
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
+    dashboard_access = load_dashboard_access()
     application.state.trust_status = inspect_trust_status()
     application.state.read_only_policy = load_read_only_policy()
     # Operator approvals are a separate, read-only configuration contract.
     # Invalid configured policy fails startup; browser profiles never grant it.
     load_authentication_policies()
+    monitors = SyntheticService.from_environment(ScanRequest, execute_scan, monitoring_for_scan)
+    application.state.monitors = monitors
+    application.state.dashboard_access = dashboard_access
+    application.state.browser_inventory = None
+    application.state.browser_inventory_lock = asyncio.Lock()
     try:
+        if monitors:
+            await monitors.start()
         yield
     finally:
+        del application.state.dashboard_access
+        if monitors:
+            await monitors.stop()
         await SCAN_REGISTRY.shutdown()
 
 
@@ -188,6 +218,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+app.add_middleware(DashboardAccessMiddleware)
 
 
 @app.exception_handler(RequestValidationError)
@@ -291,6 +322,16 @@ class ApprovedReadPostOperation(BaseModel):
 class ScanRequest(BaseModel):
     model_config = {"frozen": True, "extra": "forbid"}
     target: str = Field(min_length=1, max_length=4096)
+    browser_engine: BrowserEngine = "chromium"
+    browser_product: BrowserProduct | None = None
+    browser_fallback: bool = False
+    check_accessibility: bool = True
+    monitoring_profile: str | None = Field(None, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
+    probe_timeout_ms: int = Field(5000, ge=250, le=60000)
+    probe_retries: int = Field(1, ge=0, le=3)
+    min_request_interval_ms: int = Field(250, ge=0, le=60000)
+    check_service_status: bool = True
+    assertions: AssertionList = Field(default_factory=list, repr=False)
     # Every scan setting is operator-configurable from the UI/API. Only
     # technical bounds apply: millisecond values must fit browser timers.
     max_pages: int = Field(500, ge=1)
@@ -310,6 +351,8 @@ class ScanRequest(BaseModel):
     readiness_event: str | None = Field(None, max_length=128, pattern=r"^[A-Za-z][A-Za-z0-9_.:-]{0,127}$")
     concurrency_limit: int = Field(MAX_CONCURRENT_SCANS, ge=1, le=MAX_CONCURRENT_SCANS)
     check_links: bool = True
+    start_urls: list[str] = Field(default_factory=list, max_length=10000)
+    include_sitemap: bool = False
     check_console: bool = True
     check_resources: bool = True
     check_performance: bool = True
@@ -317,11 +360,20 @@ class ScanRequest(BaseModel):
     allow_subdomains: bool = False
     allow_private_networks: bool = False
     resource_hosts: list[str] = Field(default_factory=list)
+    # Page assets (images, styles, scripts, fonts, GET data) from the site's own
+    # domain, such as images.cdn.example.com for www.example.com. Only read-only
+    # methods, every destination still passes the network policy, and these
+    # hosts are never crawled.
+    same_site_resources: bool = True
+    # Public websites often load assets from other domains (a CDN such as
+    # cloudfront.net, fonts, analytics). Off by default: only read-only methods,
+    # every destination still passes the network policy, never crawled.
+    allow_third_party_resources: bool = False
     approved_read_post_operations: list[ApprovedReadPostOperation] = Field(default_factory=list)
     portal_hosts: list[str] = Field(default_factory=list)
     credential_hosts: list[str] = Field(default_factory=list)
     authentication_hosts: list[str] = Field(default_factory=list)
-    query_parameter_policy: Literal["ignore", "allowlist", "preserve"] = "ignore"
+    query_parameter_policy: Literal["ignore", "allowlist", "preserve"] = "preserve"
     allowed_query_parameters: list[str] = Field(default_factory=list)
     slow_page_threshold_ms: int = Field(5000, ge=500, le=BROWSER_TIMER_LIMIT_MS)
     large_resource_threshold_bytes: int = Field(1048576, ge=1024)
@@ -341,6 +393,10 @@ class ScanRequest(BaseModel):
     # long without it, validate it as a linked document instead of waiting
     # for the route timeout. 0 always requires the configured condition.
     shell_marker_grace_ms: int = Field(2000, ge=0, le=BROWSER_TIMER_LIMIT_MS)
+    # A fully loaded document that stays empty, with its DOM and network quiet
+    # for this long, is reported as a blank page instead of spending the whole
+    # route budget waiting for content that never arrives. 0 waits the full budget.
+    blank_page_grace_ms: int = Field(3000, ge=0, le=BROWSER_TIMER_LIMIT_MS)
     # How long an activated in-page control (tab, panel, dialog, popover) may
     # take to show an observable outcome. An activation that changes nothing
     # is reported as NO_OBSERVABLE_CHANGE (or ACTIVATION_TIMEOUT when its
@@ -377,6 +433,20 @@ class ScanRequest(BaseModel):
     mutation_acknowledged: bool = False
     mutation_endpoint_allowlist: list[str] = Field(default_factory=list, max_length=50)
 
+    @model_validator(mode="before")
+    @classmethod
+    def compatible_browser(cls, values):
+        if isinstance(values, dict) and isinstance(values.get("browser_product"), str):
+            product = values["browser_product"]
+            # Unknown products are rejected by the literal field, without
+            # exposing the supplied value or consulting an executable path.
+            if product in BROWSER_PRODUCTS and product != "auto":
+                engine = engine_for_product(product)
+                if values.get("browser_engine", engine) != engine:
+                    raise ValueError("Incompatible browser product and engine")
+                return {**values, "browser_engine": engine}
+        return values
+
     @field_validator("target", mode="before")
     @classmethod
     def normalize_target(cls, target):
@@ -397,6 +467,22 @@ class ScanRequest(BaseModel):
             value = normalized_host(host)
             if not value or "/" in value or "://" in value:
                 raise ValueError(f"Configured host must be a hostname: {host}")
+            cleaned.append(value)
+        return list(dict.fromkeys(cleaned))
+
+    @field_validator("start_urls")
+    @classmethod
+    def validate_start_urls(cls, urls: list[str]) -> list[str]:
+        cleaned = []
+        for item in urls:
+            value = item.strip()
+            if not value or len(value) > 4096 or re.search(r"[\x00-\x20\\]", value):
+                raise ValueError("Enter one absolute HTTP(S) URL or relative path per line")
+            # Resolve again against the actual post-redirect landing page during discovery.
+            candidate = normalize_route_url(value, base_url="https://example.invalid/")
+            if not candidate:
+                raise ValueError("Start URLs must be HTTP(S) and contain no embedded credentials")
+            validate_http_url(candidate)
             cleaned.append(value)
         return list(dict.fromkeys(cleaned))
 
@@ -750,7 +836,7 @@ async def detect_auth_signals(page) -> tuple[bool, bool]:
             publicMain.some(main => !main.contains(input));
           const codeLabel = input => [input.name, input.id, input.getAttribute('aria-label'),
             ...Array.from(input.labels || [], label => label.textContent),
-            ...(input.getAttribute('aria-labelledby') || '').split(/\\s+/)
+            ...(input.getAttribute('aria-labelledby') || '').split(/\\s+/).filter(Boolean)
               .map(id => document.getElementById(id)?.textContent || '')
           ].filter(Boolean).join(' ');
           return {
@@ -848,6 +934,42 @@ async def application_build():
     return build_diagnostics()
 
 
+@app.get("/api/monitors")
+async def monitor_overview():
+    service = getattr(app.state, "monitors", None)
+    if not service:
+        return {"enabled": False, "monitors": []}
+    return {"enabled": True, "monitors": await service.overview()}
+
+
+@app.get("/api/monitors/{name}")
+async def monitor_details(name: str, limit: int = 100):
+    service = getattr(app.state, "monitors", None)
+    if not service or name not in service.monitors:
+        raise HTTPException(404, "Unknown monitor")
+    if not 1 <= limit <= 1000:
+        raise HTTPException(400, "History limit must be between 1 and 1000")
+    return await service.detail(name, limit)
+
+
+@app.get("/api/browsers")
+async def browser_inventory(request: Request):
+    """The scanner host only. Discovery never launches a product or returns a path."""
+    state = request.app.state
+    async with state.browser_inventory_lock:
+        cached = state.browser_inventory
+        if cached and time.monotonic() < cached[0]:
+            return cached[1]
+        try:
+            async with asyncio.timeout(8), async_playwright() as playwright:
+                choices = discover_browsers(playwright)
+        except (TimeoutError, OSError, PlaywrightError):
+            raise HTTPException(503, "Browser discovery unavailable") from None
+        inventory = {"scope": "SCANNER_HOST", "headless": True, "browsers": choices}
+        state.browser_inventory = (time.monotonic() + 60, inventory)
+        return inventory
+
+
 @app.get("/api/scan-settings")
 async def scan_settings():
     """Defaults and technical bounds of every numeric/boolean scan setting.
@@ -866,7 +988,10 @@ async def scan_settings():
                 if value is not None:
                     entry[key] = value
         settings[name] = entry
-    return {"settings": settings, "deployment": {"max_concurrent_scans": MAX_CONCURRENT_SCANS}}
+    return {
+        "settings": settings, "browser_engines": BROWSER_ENGINES,
+        "deployment": {"max_concurrent_scans": MAX_CONCURRENT_SCANS},
+    }
 
 
 @app.get("/healthz", include_in_schema=False)
@@ -875,15 +1000,16 @@ async def healthz():
 
 
 @app.get("/api/auth-profiles")
-async def auth_profiles():
-    profiles = discover_storage_profiles()
+async def auth_profiles(request: Request):
+    actor = getattr(request.state, "actor", None)
+    profiles = discover_storage_profiles() if actor is None or actor.role == "admin" else []
     return {
         "profiles": profiles,
         "maximum_concurrent_scans": MAX_CONCURRENT_SCANS,
         "refresh_enabled_profiles": discover_refresh_profiles(profiles),
         "message": None if profiles else (
             "No valid SSO session profiles are mounted. A desktop browser session is separate "
-            "from Chromium running in this container."
+            "from the validator's isolated browser."
         ),
     }
 
@@ -930,12 +1056,45 @@ class _SessionExpiredDuringScan(_AuthenticationGateFailure):
 POLICY_AUTHENTICATION_FAILURES = frozenset({"AUTHENTICATION_BLOCKED", "AUTHENTICATION_CONFIGURATION_ERROR"})
 
 
+def monitoring_for_scan(req: ScanRequest):
+    if req.monitoring_profile:
+        try:
+            profile = load_monitoring_profile(req.monitoring_profile, req.target)
+            if req.authentication.mode != "none" or req.credential_hosts:
+                raise ValueError("Conflicting credentials")
+        except (KeyError, ValueError, OSError, TypeError, AttributeError):
+            raise HTTPException(400, "Monitoring profile is unavailable or incompatible with this target") from None
+        return profile
+    return None
+
+
 async def execute_scan(
     req: ScanRequest,
     *,
     scan_id: str | None = None,
     progress_callback: ProgressCallback | None = None,
     cancel_event: asyncio.Event | None = None,
+):
+    profile = monitoring_for_scan(req)
+    if profile and profile.readiness_selector:
+        req = req.model_copy(update={"readiness_selector": profile.readiness_selector})
+    checks = ScanChecks(req, profile)
+    auth = req.authentication
+    values = [v.get_secret_value() for v in (
+        auth.token, auth.password, *auth.headers.values(), *(cookie.value for cookie in auth.cookies)
+    ) if v is not None and len(v.get_secret_value()) >= 8]
+    if profile:
+        values.extend(profile.headers.values())
+    with redact_scan_secrets(values):
+        report = await _browser_scan(
+            req, checks, scan_id=scan_id, progress_callback=progress_callback, cancel_event=cancel_event,
+        )
+        return redact_reflections(checks.attach(report))
+
+
+async def _browser_scan(
+    req: ScanRequest, checks: ScanChecks, *, scan_id: str | None,
+    progress_callback: ProgressCallback | None, cancel_event: asyncio.Event | None,
 ):
     # Each scan receives its own effective configuration. Do not write policy
     # approvals into a caller's request, mounted profile, or another session.
@@ -992,7 +1151,11 @@ async def execute_scan(
             log_event(logging.WARNING, "SCAN_PROGRESS_DEADLINE_REACHED", scan_id=scan_id)
 
     async def failed_authentication_report(error: dict, diagnostics: list[dict] | None = None) -> dict:
-        await publish_progress("FAILED")
+        access_barrier = error["category"] in {
+            "CHALLENGE_REQUIRED", "ACCESS_RESTRICTED", "BROWSER_UNAVAILABLE", "UNRESOLVED_REDIRECT",
+            "AUTHENTICATION_REQUIRED",
+        }
+        await publish_progress("PARTIAL" if access_barrier else "FAILED")
         elapsed = max(0, round((time.perf_counter() - scan_started) * 1000))
         report = apply_global_authentication_failure({
             "report_schema_version": REPORT_SCHEMA_VERSION,
@@ -1012,7 +1175,37 @@ async def execute_scan(
             "summary": {"total_scan_duration_ms": elapsed},
             "safety": {"read_only_enforced": True, "mutations_enabled": False},
         }, error, diagnostics=diagnostics or [])
-        log_event(logging.ERROR, "SCAN_AUTHENTICATION_FAILED", scan_id=scan_id,
+        if error["category"] in {"DNS_ERROR", "NETWORK_ERROR", "TLS_ERROR", "NAVIGATION_ERROR"} and error["http_status"] is None:
+            # No document was obtained. Keep the transport error separate from the page verdict.
+            report["start_page"]["page_outcome"] = "UNVERIFIED"
+            report["summary"]["page_outcomes"].update(FAILED=0, UNVERIFIED=1)
+        if access_barrier:
+            # Preserve legacy bootstrap diagnostics, but do not turn a denied
+            # document into an authentication failure or a failed scan.
+            report["scan_status"] = report["outcome"] = "PARTIAL"
+            report["authentication_status"] = "NOT_TESTED"
+            report["summary"].update(status="PARTIAL", scan_status="PARTIAL", authentication_status="NOT_TESTED")
+            for item in (report["coverage"], report["summary"]):
+                item.update(execution_status="PARTIAL", scan_completeness="PARTIAL")
+            report["session"]["status"] = "NOT_TESTED"
+            report["coverage_dimensions"]["execution"].update(status="PARTIAL", reason=error["category"])
+            report["coverage_dimensions"]["authentication"].update(status="NOT_TESTED")
+            report["summary"]["coverage_detail"] = "Browser validation was limited. See the independent health checks."
+        if req.check_links and req.start_urls:
+            requested = normalize_route_url(req.target, query_policy=req.query_parameter_policy,
+                                            allowed_query_parameters=set(req.allowed_query_parameters))
+            declared = {
+                normalize_route_url(url, base_url=req.target, query_policy=req.query_parameter_policy,
+                                    allowed_query_parameters=set(req.allowed_query_parameters))
+                for url in req.start_urls
+            }
+            report["unattempted_start_urls"] = [
+                {"url": sanitized_url(url), "page_outcome": "UNVERIFIED", "reason": "START_PAGE_UNAVAILABLE"}
+                for url in sorted(filter(None, declared)) if url != requested
+                and url_in_scan_scope(url, root_host, req.allow_subdomains, set(req.portal_hosts))
+            ]
+        log_event(logging.WARNING if access_barrier else logging.ERROR,
+                  "SCAN_BROWSER_LIMITED" if access_barrier else "SCAN_AUTHENTICATION_FAILED", scan_id=scan_id,
                   classification=error["category"], stage=error["stage"],
                   http_status=error.get("http_status"))
         return report
@@ -1028,13 +1221,15 @@ async def execute_scan(
         if preflight_timeout_reached or time.perf_counter() >= deadline:
             preflight_timeout_reached = True
             return
-        budget = asyncio.timeout_at(deadline)
+        budget = asyncio.timeout_at(min(deadline, time.perf_counter() + req.probe_timeout_ms / 1000))
         try:
             async with budget:
                 await _resolve_with_logging(host, req, scan_id)
         except TimeoutError:
             if not budget.expired():
                 raise
+            if time.perf_counter() < deadline:
+                raise DestinationError("DNS_ERROR", "DNS preflight timed out") from None
             # No browser is started after this. The normal deadline/report
             # path below records PARTIAL / SCAN_TIMEOUT, not a target failure.
             preflight_timeout_reached = True
@@ -1042,6 +1237,8 @@ async def execute_scan(
 
     await publish_progress("INITIALIZING")
     requested_target = req.target.strip()
+    if req.allow_mutations:
+        raise HTTPException(400, "Portal health validation is read-only; mutations cannot be enabled")
     log_event(logging.INFO, "SCAN_STARTED", scan_id=scan_id, requested_url=requested_target)
     try:
         root_host, _port = validate_http_url(requested_target)
@@ -1100,10 +1297,14 @@ async def execute_scan(
         await resolve_preflight(root_host)
     except DestinationError as exc:
         log_event(logging.ERROR, exc.classification, scan_id=scan_id, hostname=root_host, error=exc.public_message)
+        if exc.classification == "DNS_ERROR":
+            async with SCAN_LIMITER.slot(req.concurrency_limit, cancel_event), checks.running(deadline, cancel_event):
+                pass
+            return await failed_authentication_report(create_authentication_error(
+                "DNS_ERROR", stage="INITIAL_NAVIGATION", endpoint=requested_target,
+                duration_ms=round((time.perf_counter() - scan_started) * 1000),
+            ))
         raise HTTPException(400, exc.public_message) from exc
-
-    if req.allow_mutations:
-        raise HTTPException(400, "Portal health validation is read-only; mutations cannot be enabled")
 
     try:
         read_only_policy: ReadOnlyPolicy = app.state.read_only_policy
@@ -1139,6 +1340,8 @@ async def execute_scan(
     )
 
     approved_resource_hosts = {normalized_host(host) for host in req.resource_hosts}
+    # Same-site or third-party asset hosts that already passed port and DNS policy.
+    validated_asset_hosts: set[str] = set()
     for host in approved_resource_hosts:
         try:
             await resolve_preflight(host)
@@ -1248,6 +1451,7 @@ async def execute_scan(
     discovery_duration_ms = 0
     validation_duration_ms = 0
     results: list[dict] = []
+    progress_counts = Counter(page_progress([]))
     authentication_diagnostics: list[dict] = []
     requested_route = normalize_route_url(
         requested_target,
@@ -1278,6 +1482,11 @@ async def execute_scan(
     queued_popover_views: set[tuple[str, str, str]] = set()
     # Every route observation handed to the queue, before deduplication.
     discovery_observations = Counter()
+    sitemap_report = (
+        {"status": "UNAVAILABLE", "urls_discovered": 0, "documents_processed": 0,
+         "reasons": ["DISCOVERY_NOT_COMPLETED"]}
+        if req.include_sitemap and req.check_links else None
+    )
     # Destinations outside the configured scope: reported, never visited.
     external_destinations: dict[str, dict[str, object]] = {}
     # Signatures of shared navigation controls already explored in this scan.
@@ -1394,7 +1603,7 @@ async def execute_scan(
                         ],
                     })
                 continue
-            if any(word in urlparse(identity).path.lower() for word in DANGEROUS_PATH_WORDS):
+            if unsafe_discovery_url(identity):
                 continue
             if not route.view_control and identity in view_navigation_aliases:
                 remember_route_discovery(
@@ -1528,6 +1737,8 @@ async def execute_scan(
             category = "APPLICATION_NOT_READY"
         elif category == "MFA_REQUIRED":
             pass
+        elif category == "AUTH_REQUIRED" and status == 401 and req.authentication.mode == "none" and not checks.profile:
+            category = "AUTHENTICATION_REQUIRED"
         elif category in {"AUTH_REQUIRED", "AUTHENTICATION_REQUIRED", "AUTH_FAILED"}:
             category = (
                 "SESSION_EXPIRED" if application_gate_confirmed and req.authentication.mode != "none"
@@ -1543,7 +1754,8 @@ async def execute_scan(
                 status is not None and status >= 500
                 or category in {"HTTP_ERROR", "DNS_ERROR", "NETWORK_ERROR", "NAVIGATION_ERROR"}
             )
-            and category not in {"AUTHENTICATION_BLOCKED", "TLS_ERROR", "AUTHENTICATION_CONFIGURATION_ERROR"}
+            and category not in {"AUTHENTICATION_BLOCKED", "TLS_ERROR", "AUTHENTICATION_CONFIGURATION_ERROR",
+                                 "CHALLENGE_REQUIRED"}
             and (status is None or status >= 500)
         ):
             category = "IDENTITY_PROVIDER_UNAVAILABLE"
@@ -1571,6 +1783,7 @@ async def execute_scan(
             return None
         return next((event for event in reversed(scan_api_events[session_evidence_start:]) if (
             event.get("status") == 401 and not event.get("blocked_by_validator")
+            and event.get("http_classification") != "CHALLENGE_REQUIRED"
             and event.get("phase") != "SESSION_REFRESH"
             and (
                 event.get("importance") == "AUTHENTICATION"
@@ -1671,16 +1884,37 @@ async def execute_scan(
                 network_observer.finalize_pending()
 
 
-    async with scan_deadline_scope(), SCAN_LIMITER.slot(req.concurrency_limit, cancel_event):
+    explicitly_approved = {
+        *approved_portal_hosts, *approved_resource_hosts, *req.authentication_hosts,
+        *(rule.host for rule in read_only_policy.safe_application_requests),
+    }
+
+    async def browser_destination(host, private):
+        # A public page cannot make an arbitrary private address an approved
+        # resource just because the scan also has an internal scope.
+        allow_private = private and (
+            host in explicitly_approved or host_in_scope(host, root_host, req.allow_subdomains)
+        )
+        return await resolve_and_validate(host, allow_private)
+
+    egress = BrowserEgress(browser_destination, req.allow_private_networks, req.probe_timeout_ms)
+    async with (scan_deadline_scope(), SCAN_LIMITER.slot(req.concurrency_limit, cancel_event),
+                checks.running(deadline, cancel_event), egress.serve()):
         if time.perf_counter() >= deadline:
             raise TimeoutError("Total scan budget expired before browser startup")
         async with async_playwright() as playwright:
             browser_started = time.perf_counter()
-            browser = await playwright.chromium.launch(
-                headless=True,
-                args=["--disable-dev-shm-usage"],
-            )
-            log_event(logging.INFO, "BROWSER_LAUNCHED", scan_id=scan_id)
+            try:
+                browser = await launch_browser(
+                    playwright, req.browser_engine, proxy=egress.proxy,
+                    browser_product=req.browser_product, browser_fallback=req.browser_fallback,
+                    identity=checks.browser_identity,
+                )
+            except (PlaywrightError, OSError):
+                reject_global_authentication(
+                    "BROWSER_UNAVAILABLE", status=None, endpoint=requested_target, stage="INITIALIZING",
+                )
+            log_event(logging.INFO, "BROWSER_LAUNCHED", scan_id=scan_id, browser_engine=req.browser_engine)
             try:
                 storage_hosts = {root_host, *approved_portal_hosts, *credential_hosts, *req.authentication_hosts}
                 if root_host.startswith("www."):
@@ -1694,6 +1928,8 @@ async def execute_scan(
                     and (scoped_state.get("cookies") or scoped_state.get("origins"))
                 )
                 context = await browser.new_context(**context_options)
+                if req.assertions:
+                    checks.assertions.attach(context)
                 browser_startup_duration_ms = round((time.perf_counter() - browser_started) * 1000)
                 browser_context_count += 1
                 await context.add_init_script(script=ROUTE_OBSERVER_SCRIPT)
@@ -1752,6 +1988,7 @@ async def execute_scan(
                 popup_observation_failures = 0
                 accounted_popup_observation_failures = 0
                 primary_page = None
+                portable_guard: PortableRedirectGuard | None = None
 
                 def remember_page_observation(owner_page, event):
                     if owner_page is None:
@@ -1838,7 +2075,10 @@ async def execute_scan(
                     return activity
 
                 def record_console_error(message, owner_page):
-                    if message.type in {"error", "warning"}:
+                    # Chrome echoes each request this validator aborted ("blockedbyclient")
+                    # as a console error. The block is already reported on the resource
+                    # itself (blocked_by_validator), so it is not the page's own error.
+                    if message.type in {"error", "warning"} and "net::ERR_BLOCKED_BY_CLIENT" not in message.text:
                         owner = ((active_route_id, active_route_activation_id, observation_phase)
                                  if owner_page == page else popup_origins.get(request_identity(owner_page), (None, None, None)))
                         event = {"message": sanitized_diagnostic(message.text), "initiating_route": owner[0], "route_activation_id": owner[1]}
@@ -2147,6 +2387,10 @@ async def execute_scan(
                     owner = request_owners.pop(
                         request_identity(request), request_origin(request)[:2],
                     )
+                    if portable_guard and request_identity(request) in portable_guard.redirected_requests:
+                        # We deliberately stopped a validated 3xx before
+                        # dispatching a fresh, guarded GET to its Location.
+                        return
                     initiating_route = owner[0]
                     key = request_event_key(request)
                     reasons = validator_blocks.get(key)
@@ -2264,6 +2508,7 @@ async def execute_scan(
                         if api_event is not None:
                             remember_request_observation(response.request, api_event)
                             api_event["content_type"] = content_type
+                            api_event["http_classification"] = classify_response(response.status, response.headers)
                             log_event(
                                 logging.DEBUG,
                                 "API_RESPONSE_OBSERVED",
@@ -2278,6 +2523,7 @@ async def execute_scan(
                             )
                             if (
                                 api_event.get("request_classification") == "SESSION_REFRESH"
+                                and api_event["http_classification"] != "CHALLENGE_REQUIRED"
                                 and 200 <= response.status < 400
                             ):
                                 log_event(
@@ -2414,11 +2660,17 @@ async def execute_scan(
                     # closing on DOMContentLoaded cancels lazy APIs and auth work.
 
                 async def ensure_redirect_guard(owner_page):
+                    if portable_guard is not None:
+                        return portable_guard
                     key = request_identity(owner_page)
                     task = guard_install_tasks.get(key)
                     if task is None:
                         async def validate_redirect_policy(destination, source, metadata):
                             destination_host, _ = validate_http_url(destination)
+                            if urlparse(source).scheme == "https" and urlparse(destination).scheme != "https":
+                                raise DestinationError("NAVIGATION_ERROR", "Insecure redirect from HTTPS was blocked")
+                            if checks.profile and checks.profile.matches(source) and not checks.profile.matches(destination):
+                                raise DestinationError("NAVIGATION_ERROR", "Monitoring redirect outside approved origin")
                             await _resolve_with_logging(destination_host, req, scan_id)
                             source_host = normalized_host(urlparse(source).hostname or "")
                             # Playwright header overrides are inherited by native
@@ -2461,6 +2713,7 @@ async def execute_scan(
                                 navigation_hosts.add(destination_host)
                                 authentication_navigation.observe(source, metadata["method"])
                                 if owner_page == page and current_tracker is not None:
+                                    current_tracker.record_response(source, metadata["response_status"])
                                     for hop in (source, destination):
                                         if not current_tracker.destinations or current_tracker.destinations[-1].raw_url != urldefrag(hop).url:
                                             current_tracker.record_destination(hop, allow_revisit=authentication_navigation.active)
@@ -2475,6 +2728,9 @@ async def execute_scan(
                             policy_started = time.perf_counter()
                             try:
                                 await validate_redirect_policy(destination, source, metadata)
+                                await egress.approve(destination)
+                                if metadata["main_document"] and req.browser_engine == "chromium":
+                                    await pace_http(normalized_host(urlparse(destination).hostname or ""), req.min_request_interval_ms)
                             finally:
                                 if owner_page == page and metadata["main_document"]:
                                     navigation_policy_intervals.append((policy_started, time.perf_counter()))
@@ -2483,6 +2739,9 @@ async def execute_scan(
                             nonlocal navigation_policy_error
                             if metadata["main_document"] and owner_page == page:
                                 navigation_policy_error = exc
+                            if metadata.get("transfer_error"):
+                                # Transport failures are not policy denials.
+                                return
                             event_key = (
                                 sanitized_url(metadata["url"]), metadata["method"],
                                 block_resource_kind(metadata["resource_type"]), metadata["main_document"],
@@ -2499,6 +2758,14 @@ async def execute_scan(
                             )
 
                         async def install():
+                            nonlocal portable_guard
+                            if req.browser_engine != "chromium":
+                                portable_guard = PortableRedirectGuard(
+                                    validate_destination=validate_redirect, on_policy_error=redirect_denied,
+                                    max_redirects=req.max_redirects, engine=req.browser_engine,
+                                    timeout_ms=req.navigation_timeout_ms or req.timeout_ms,
+                                )
+                                return portable_guard
                             guard = await RedirectResponseGuard.install_browser(
                                 browser, validate_destination=validate_redirect,
                                 on_policy_error=redirect_denied,
@@ -2632,6 +2899,23 @@ async def execute_scan(
                         except DestinationError:
                             await abort_by_validator(route, "network_policy")
                             return
+                    elif (
+                        request_url.scheme in {"http", "https"} and host
+                        and not (portal_scoped or resource_scoped or host in navigation_hosts)
+                        and request.method.upper() in {"GET", "HEAD"}
+                        and (req.allow_third_party_resources
+                             or (req.same_site_resources and same_site_host(host, root_host)))
+                    ):
+                        # A read-only page asset outside the crawl hosts. It is
+                        # loaded, not crawled, and still passes port and DNS policy.
+                        if host not in validated_asset_hosts:
+                            try:
+                                validated_host, _ = validate_http_url(request.url)
+                                await _resolve_with_logging(validated_host, req, scan_id)
+                            except DestinationError:
+                                await abort_by_validator(route, "network_policy")
+                                return
+                            validated_asset_hosts.add(host)
                     elif request_url.scheme not in {"http", "https"} or not (
                         portal_scoped or resource_scoped or host in navigation_hosts or approved_operation is not None
                     ):
@@ -2790,8 +3074,22 @@ async def execute_scan(
                     elif api_event is not None:
                         network_observer.mark_allowed(request, "SAFE_METHOD")
 
+                    try:
+                        await egress.approve(request.url)
+                    except (DestinationError, ValueError, TimeoutError):
+                        await abort_by_validator(route, "network_policy")
+                        return
+                    if main_navigation:
+                        await pace_http(host, req.min_request_interval_ms)
+                    headers = None
                     if authentication_manager.configured_headers():
                         headers = authentication_manager.headers_for_request(request.headers, host)
+                    elif checks.profile and checks.profile.headers and checks.profile.matches(request.url):
+                        headers = {**request.headers, **checks.profile.headers}
+                    if portable_guard is not None:
+                        network_observer.mark_dispatched(request)
+                        return headers, is_primary_navigation(request)
+                    if headers is not None:
                         await route.continue_(headers=headers)
                     else:
                         # Avoid converting browser-managed credentials into
@@ -2803,10 +3101,15 @@ async def execute_scan(
                     policy_started = time.perf_counter()
                     primary_navigation = is_primary_navigation(route.request)
                     try:
-                        await route_guard_policy(route)
+                        portable_request = await route_guard_policy(route)
                     finally:
                         if primary_navigation:
                             navigation_policy_intervals.append((policy_started, time.perf_counter()))
+                    # A guarded fetch waits for the response body. Count that
+                    # time towards the transfer, outside the policy overhead.
+                    if portable_request is not None:
+                        headers, primary = portable_request
+                        await portable_guard.dispatch(route, headers=headers, primary=primary)
 
                 context.on("request", record_request)
                 context.on("requestfailed", record_failed_request)
@@ -2944,9 +3247,12 @@ async def execute_scan(
                         ))
                         current_tracker = NavigationTracker(req.max_redirects)
                         navigation_policy_error = None
-                        response = await primary_page.goto(
-                            requested_target, wait_until="domcontentloaded", timeout=budget_ms,
-                        )
+                        if portable_guard is not None:
+                            response = await portable_guard.goto(primary_page, requested_target, budget_ms)
+                        else:
+                            response = await primary_page.goto(
+                                requested_target, wait_until="domcontentloaded", timeout=budget_ms,
+                            )
                         settled = await settle_authentication_navigation(
                             primary_page,
                             in_portal_scope=lambda candidate: url_in_scan_scope(
@@ -3089,17 +3395,7 @@ async def execute_scan(
                             "VALIDATING_ROUTES" if application_gate_confirmed else "AUTHENTICATING",
                             discovered=len(discovered_routes),
                             queued=len(queue) + 1,
-                            validated=len(results),
-                            healthy=sum(bool(item.get("passed")) for item in results),
-                            failed=sum(
-                                item.get("validation_status") == "FAIL"
-                                or item.get("page_load_status") == "FAILED_TO_LOAD"
-                                for item in results
-                            ),
-                            warnings=sum(
-                                item.get("classification") == "PASS_WITH_WARNINGS"
-                                for item in results
-                            ),
+                            **progress_counts,
                             current_route=active_route_id,
                         )
                         current_tracker = NavigationTracker(req.max_redirects)
@@ -3143,6 +3439,7 @@ async def execute_scan(
                         external_links: list[str] = []
                         redirects: list[dict] = []
                         render_health: dict[str, object] | None = None
+                        accessibility = None
                         application_ready = False
                         dom_target = page
                         opened_new_page = False
@@ -3202,6 +3499,7 @@ async def execute_scan(
                                             route_metadata.get(route_key, {}).get("navigation_hierarchy", ())
                                         ),
                                         on_popup=select_semantic_popup,
+                                        guarded_goto=portable_guard.goto if portable_guard else None,
                                         activation_timeout_ms=req.ui_activation_timeout_ms,
                                     )
                                     if semantic_popup is not None:
@@ -3240,6 +3538,10 @@ async def execute_scan(
 
                                     auth_settle = await settle_authentication_navigation(
                                         page,
+                                        challenge_observed=lambda: bool(
+                                            (latest_document_response or response) is not None
+                                            and challenge_header((latest_document_response or response).headers)
+                                        ),
                                         in_portal_scope=lambda candidate: url_in_scan_scope(
                                             candidate, root_host, req.allow_subdomains, approved_portal_hosts,
                                         ),
@@ -3321,8 +3623,15 @@ async def execute_scan(
                                         response_headers = dict(evidence["response_headers"])
                                         inherited_strict_tls = bool(evidence["strict_tls"])
                                         security_headers_inherited = True
+                                    challenged = challenge_header(response_headers)
+                                    if not challenged and status in {200, 403, 429, 503}:
+                                        # Inspect only structural signals, never return HTML, scripts or challenge tokens.
+                                        challenged = await evaluate_dom(dom_target, """() => Boolean(
+                                            (document.querySelector('form#challenge-form') || window._cf_chl_opt)
+                                            && document.querySelector('script[src*="/cdn-cgi/challenge-platform/"]')
+                                        )""")
                                     if (
-                                        url_in_scan_scope(
+                                        not challenged and url_in_scan_scope(
                                             final_raw_url,
                                             root_host,
                                             req.allow_subdomains,
@@ -3368,15 +3677,20 @@ async def execute_scan(
                                         error_classification=None,
                                         password_form=password_form,
                                         mfa_form=mfa_form,
+                                        challenge_detected=challenged,
                                     )
-                                    if auth_settle["timed_out"] and auth_settle["stage"] != "APPLICATION_BOOTSTRAP_PENDING":
+                                    if (authentication_classification != "CHALLENGE_REQUIRED" and auth_settle["timed_out"]
+                                            and auth_settle["stage"] != "APPLICATION_BOOTSTRAP_PENDING"):
                                         authentication_classification = "AUTH_TIMEOUT"
                                     if active_route_activation_id in authentication_denials:
                                         authentication_classification = "AUTHENTICATION_BLOCKED"
+                                    if (status in {301, 302, 303, 307, 308}
+                                            and authentication_classification == "PASS"):
+                                        authentication_classification = "UNRESOLVED_REDIRECT"
                                     if (
                                         application_gate_confirmed and status == 403 and final_in_scope
                                         and not password_form and not mfa_form
-                                        and authentication_classification != "AUTHENTICATION_BLOCKED"
+                                        and authentication_classification == "ACCESS_RESTRICTED"
                                         and not auth_protocol_signal(final_raw_url, boundary_only=True)
                                     ):
                                         authentication_classification = "AUTHORIZATION_DENIED"
@@ -3446,6 +3760,7 @@ async def execute_scan(
                                             if application_gate_confirmed and dom_target == page and status is not None
                                             and (req.readiness_selector or req.readiness_event) else 0
                                         ),
+                                        blank_page_grace_ms=req.blank_page_grace_ms if dom_target == page else 0,
                                     ) if authentication_classification == "PASS" else None
                                     if dom_target != page and render_health is not None and (req.readiness_selector or req.readiness_event):
                                         # The configured application-shell selector lives
@@ -3481,6 +3796,7 @@ async def execute_scan(
                                             authentication_mode=req.authentication.mode, status=status,
                                             final_url=final_raw_url, target_in_scope=final_in_scope,
                                             error_classification=None, password_form=password_form, mfa_form=mfa_form,
+                                            challenge_detected=bool((render_health or {}).get("challenge_indicators")),
                                         )
                                     if active_route_activation_id in authentication_denials:
                                         authentication_classification = "AUTHENTICATION_BLOCKED"
@@ -3490,6 +3806,8 @@ async def execute_scan(
                                     )
                                     if application_ready:
                                         browser_lifecycle.advance("APPLICATION_READY")
+                                        if req.assertions:
+                                            await checks.assertions.evaluate_dom(dom_target, ready=True, deadline=deadline)
                                         # Bootstrap headings/titles may still describe a
                                         # loading surface immediately after navigation.
                                         # Name the rendered destination, not that placeholder.
@@ -3497,6 +3815,8 @@ async def execute_scan(
                                             await retry_dom_operation(dom_target, dom_target.title), limit=512,
                                         )
                                         name_evidence = await collect_route_name_evidence(dom_target)
+                                        if req.check_accessibility:
+                                            accessibility = await inspect_accessibility(dom_target, route_deadline)
                                     elif authentication_classification != "PASS":
                                         browser_lifecycle.fail(
                                             authentication_classification or "AUTHENTICATION_INCOMPLETE", stage="AUTHENTICATING",
@@ -3522,8 +3842,20 @@ async def execute_scan(
                                         )
                                     if not application_gate_confirmed:
                                         if not application_ready:
+                                            # A completed, empty public document is a render
+                                            # failure. A missing session, loader or configured
+                                            # readiness marker is still a distinct access gate.
+                                            blank_page = (
+                                                authentication_classification == "PASS"
+                                                and not require_bootstrap_readiness and render_health
+                                                and render_health.get("ready_state") == "complete"
+                                                and render_health.get("text_length") == 0
+                                                and not render_health.get("busy_indicators")
+                                                and not render_health.get("network_pending")
+                                            )
                                             reject_global_authentication(
-                                                authentication_classification, status=status, endpoint=final_raw_url,
+                                                "PAGE_RENDER_ERROR" if blank_page else authentication_classification,
+                                                status=status, endpoint=final_raw_url,
                                                 stage="APPLICATION_BOOTSTRAP" if authentication_classification == "PASS" else "AUTHENTICATING",
                                                 duration_ms=round((time.perf_counter() - started) * 1000),
                                             )
@@ -3600,7 +3932,7 @@ async def execute_scan(
                                             "DISCOVERING_ROUTES",
                                             discovered=len(discovered_routes),
                                             queued=len(queue),
-                                            validated=len(results),
+                                            **progress_counts,
                                             current_route=active_route_id,
                                         )
                                         async def retain_panel_routes(routes):
@@ -3608,6 +3940,20 @@ async def execute_scan(
                                             external_links[:] = sorted(set(external_links).union(
                                                 enqueue_discovered_routes(routes, depth, final_raw_url),
                                             ))
+
+                                        async def retain_extra_pages(locations, source):
+                                            # All additional locations have the same provenance,
+                                            # scope, read-only protections and budgets as links.
+                                            for offset in range(0, len(locations), 250):
+                                                if cancel_event and cancel_event.is_set():
+                                                    return
+                                                await retain_panel_routes(additional_page_routes(
+                                                    locations[offset:offset + 250], source, final_raw_url,
+                                                ))
+                                                await asyncio.sleep(0)
+
+                                        if not results and req.start_urls:
+                                            await retain_extra_pages(req.start_urls, "start_url")
 
                                         async def observe_discovery_panel(target=page):
                                             require_current_session()
@@ -3727,6 +4073,18 @@ async def execute_scan(
                                             external_links[:] = sorted(set(external_links).union(
                                                 enqueue_discovered_routes(discovered, depth, final_raw_url),
                                             ))
+                                        if not results and req.include_sitemap:
+                                            # Keep already observed links if sitemap retrieval
+                                            # runs out of time or returns a non-XML access gate.
+                                            remaining = max(0, route_deadline - time.perf_counter())
+                                            extra_urls, sitemap = await discover_sitemap(
+                                                final_raw_url,
+                                                resolve=lambda host: _resolve_with_logging(host, req, scan_id),
+                                                deadline=route_deadline - min(1.0, remaining * 0.1),
+                                                cancel_event=cancel_event,
+                                            )
+                                            await retain_extra_pages(extra_urls, "sitemap")
+                                            sitemap_report = sitemap
                                         route_discovery_ms = round(
                                             (time.perf_counter() - discovery_started) * 1000
                                         )
@@ -3852,7 +4210,7 @@ async def execute_scan(
                             )
 
                         health_validation_started = time.perf_counter()
-                        await publish_progress("VALIDATING_ROUTES", discovered=len(discovered_routes), validated=len(results))
+                        await publish_progress("VALIDATING_ROUTES", discovered=len(discovered_routes), **progress_counts)
                         if browser_lifecycle.failed_stage is None:
                             browser_lifecycle.advance("ROUTE_VALIDATION")
                         elapsed = round((time.perf_counter() - started) * 1000)
@@ -4019,6 +4377,7 @@ async def execute_scan(
                             frame_finding["count"] = cross_origin_frames
                             health_findings.append(frame_finding)
                         classification = classify_page_result(
+                            browser_engine=req.browser_engine,
                             url=final_url or requested_url,
                             status=status,
                             error=error,
@@ -4036,19 +4395,8 @@ async def execute_scan(
                             security_headers_inherited=security_headers_inherited,
                             include_security_header_findings=not security_headers_inherited,
                         )
-                        api_failure_count = sum(
-                            bool(event.get("error"))
-                            or (isinstance(event.get("status"), int) and event["status"] >= 400)
-                            for event in page_api_events
-                            if not event.get("blocked_by_validator")
-                        )
-                        failed_api_events = [
-                            event for event in page_api_events
-                            if not event.get("blocked_by_validator") and (
-                                bool(event.get("error"))
-                                or (isinstance(event.get("status"), int) and event["status"] >= 400)
-                            )
-                        ]
+                        failed_api_events = [event for event in page_api_events if target_api_failure(event)]
+                        api_failure_count = len(failed_api_events)
                         failed_required_api_count = sum(
                             event.get("importance") == "REQUIRED" for event in failed_api_events
                         )
@@ -4198,6 +4546,7 @@ async def execute_scan(
                             "frame_navigations": page_frame_events,
                             "render_health": render_health,
                             "application_ready": application_ready,
+                            "accessibility": accessibility if application_ready else None,
                             "application_readiness": (
                                 "LINKED_DOCUMENT" if application_ready and render_health.get("configured_readiness_applicable") is False
                                 else "READY" if application_ready else "NOT_TESTED" if render_health is None
@@ -4226,6 +4575,8 @@ async def execute_scan(
                             "discovery_limitations": (
                                 int(navigation_actions.get("unresolved", navigation_actions.get("skipped", 0)))
                                 + int(bool(navigation_actions.get("timed_out")))
+                                + int(not results and sitemap_report is not None
+                                      and sitemap_report["status"] != "PROCESSED")
                             ),
                             "read_only_blocks": read_only_blocks,
                             "security_headers": header_report,
@@ -4270,22 +4621,13 @@ async def execute_scan(
                                 },
                             }
                         results.append(result)
+                        progress_counts.update(page_progress([result]))
                         active_route_identity = None
                         await publish_progress(
                             "VALIDATING_ROUTES",
                             discovered=len(discovered_routes),
                             queued=len(queue),
-                            validated=len(results),
-                            healthy=sum(bool(item.get("passed")) for item in results),
-                            failed=sum(
-                                item.get("validation_status") == "FAIL"
-                                or item.get("page_load_status") == "FAILED_TO_LOAD"
-                                for item in results
-                            ),
-                            warnings=sum(
-                                item.get("classification") == "PASS_WITH_WARNINGS"
-                                for item in results
-                            ),
+                            **progress_counts,
                             current_route=active_route_id,
                         )
                         log_event(
@@ -4395,12 +4737,18 @@ async def execute_scan(
                 # requests, which is not evidence of a target-side failure.
                 finalize_resource_observations()
                 network_observer.finalize_pending()
+                if req.assertions:
+                    await checks.finish_assertions(deadline)
                 await context.close()
             finally:
-                if network_observer is not None:
-                    finalize_resource_observations()
-                    network_observer.finalize_pending()
-                await browser.close()
+                try:
+                    if req.assertions and not checks.assertions_finished:
+                        await checks.finish_assertions(deadline)
+                    if network_observer is not None:
+                        finalize_resource_observations()
+                        network_observer.finalize_pending()
+                finally:
+                    await browser.close()
                 if network_observation_started is not None:
                     network_observation_duration_ms = round(
                         (time.perf_counter() - network_observation_started) * 1000
@@ -4455,7 +4803,7 @@ async def execute_scan(
         "FINALIZING",
         discovered=len(discovered_routes),
         queued=len(queue),
-        validated=len(results),
+        **progress_counts,
         current_route=None,
     )
     finalization_started = time.perf_counter()
@@ -4670,6 +5018,7 @@ async def execute_scan(
     summary["external_destinations_discovered"] = sum(
         item.get("route_state") == "SKIPPED_OUT_OF_SCOPE" for item in route_inventory
     )
+    summary["page_outcomes"] = summarize_page_outcomes(route_inventory)
     if isinstance(summary.get("route_states"), dict):
         summary["route_states"]["SKIPPED_OUT_OF_SCOPE"] = summary["external_destinations_discovered"]
     visited_states = Counter(str(result.get("route_state")) for result in results)
@@ -4845,13 +5194,17 @@ async def execute_scan(
         "slow_page_threshold_ms", "render_settle_ms", "min_observation_ms", "network_quiet_ms",
         "large_resource_threshold_bytes", "large_image_threshold_bytes",
         "large_js_threshold_bytes", "large_css_font_threshold_bytes",
-        "check_links", "check_console", "check_resources", "check_performance", "check_security_headers",
+        "check_links", "include_sitemap", "query_parameter_policy",
+        "same_site_resources", "allow_third_party_resources",
+        "check_console", "check_resources", "check_performance", "check_security_headers", "check_accessibility",
         "allow_subdomains", "allow_private_networks", "max_navigation_actions", "max_discovery_scrolls",
-        "discovery_timeout_ms", "network_settle_cap_ms", "shell_marker_grace_ms", "ui_activation_timeout_ms",
+        "discovery_timeout_ms", "network_settle_cap_ms", "shell_marker_grace_ms", "blank_page_grace_ms",
+        "ui_activation_timeout_ms",
         "menu_settle_ms", "reexplore_navigation_each_route",
         "session_refresh_interval_ms", "session_recovery_attempts",
         "auto_allow_read_only_posts", "auto_allow_session_renewal",
     })
+    scan_configuration["start_url_count"] = len(req.start_urls)
     scan_configuration["authentication_mode"] = req.authentication.mode
     scan_configuration["readiness_selector_configured"] = bool(req.readiness_selector)
     scan_configuration["readiness_event_configured"] = bool(req.readiness_event)
@@ -4894,6 +5247,7 @@ async def execute_scan(
         "summary": summary,
         "results": results,
         "route_inventory": route_inventory,
+        **({"sitemap": sitemap_report} if sitemap_report is not None else {}),
         "navigation_coverage": navigation_coverage(results, summary, route_inventory),
         "coverage_dimensions": build_coverage_dimensions(results, summary),
         "api_inventory": api_inventory,
@@ -4949,6 +5303,7 @@ async def execute_scan(
             "api_requests_observed": summary.get("api_requests_observed", 0),
             "api_responses_completed": summary.get("api_responses_completed", 0),
             "api_requests_blocked": summary.get("api_requests_blocked", 0),
+            "api_requests_challenged": summary.get("api_requests_challenged", 0),
             "api_requests_failed": summary.get("api_requests_failed", 0),
             "api_requests_incomplete": summary.get("api_requests_incomplete", 0),
             "api_requests_canceled": summary.get("api_requests_canceled", 0),
@@ -5049,14 +5404,23 @@ async def _run_scan_job(job: ScanJob, req: ScanRequest) -> None:
             "COMPLETED" if summary.get("scan_completeness") == "COMPLETE" else
             "PARTIAL"
         )
+        # Final-drain findings can invalidate an earlier provisional pass.
+        # Use the reconciled inventory, retaining support for older reports.
+        if "page_outcomes" in summary:
+            rows = report.get("route_inventory") or report.get("results") or [report.get("start_page") or {}]
+            counts = page_progress(rows)
+        else:
+            counts = {
+                "validated": int(summary.get("routes_validated", 0)),
+                "healthy": int(summary.get("healthy_routes", 0)),
+                "failed": int(summary.get("failed_pages", 0)),
+                "warnings": int(summary.get("routes_with_warnings", 0)),
+            }
         job.update(
             terminal_state,
-            discovered=int(summary.get("routes_discovered", 0)),
+            discovered=max(int(summary.get("routes_discovered", 0)), counts["validated"]),
             queued=0,
-            validated=int(summary.get("routes_validated", 0)),
-            healthy=int(summary.get("healthy_routes", 0)),
-            failed=int(summary.get("failed_pages", 0)),
-            warnings=int(summary.get("routes_with_warnings", 0)),
+            **counts,
             current_route=None,
             remaining_budget_ms=0,
         )
@@ -5084,21 +5448,25 @@ async def _run_scan_job(job: ScanJob, req: ScanRequest) -> None:
         )
 
 
-def _scan_job_or_404(scan_id: str) -> ScanJob:
+def _scan_job_or_404(scan_id: str, request: Request) -> ScanJob:
     job = SCAN_REGISTRY.get(scan_id)
-    if job is None:
+    actor = getattr(request.state, "actor", None)
+    if job is None or (actor and actor.role != "admin" and (actor.role == "viewer" or job.owner != actor.name)):
         raise HTTPException(404, "Scan was not found or is no longer retained")
+    request.state.audit_scan_id = job.scan_id
     return job
 
 
 @app.post("/api/scans", status_code=202)
-async def create_scan(req: ScanRequest):
+async def create_scan(req: ScanRequest, request: Request):
+    authorize_scan(request, req)
     if req.allow_mutations:
         raise HTTPException(400, "Portal health validation is read-only; mutations cannot be enabled")
     try:
         root_host, _ = validate_http_url(req.target.strip())
     except DestinationError as exc:
         raise HTTPException(400, exc.public_message) from exc
+    monitoring_for_scan(req)
     configuration_error = None
     # Retain an actionable failed job for unusable credentials/profiles without
     # queueing browser work, using the same scan-ID/report contract as runtime failures.
@@ -5115,6 +5483,9 @@ async def create_scan(req: ScanRequest):
     scan_id = str(uuid.uuid4())
     try:
         job = SCAN_REGISTRY.create(scan_id)
+        job.owner = getattr(getattr(request.state, "actor", None), "name", None)
+        job.comparison_scope = comparison_scope(req)
+        request.state.audit_scan_id = scan_id
     except ScanCapacityError as exc:
         raise HTTPException(503, "Scan capacity is currently exhausted; retry later") from exc
     if configuration_error is not None:
@@ -5126,6 +5497,7 @@ async def create_scan(req: ScanRequest):
                 {"state": "INITIALIZING", "elapsed_ms": 0}, {"state": "FAILED", "elapsed_ms": 0},
             ]},
         }, configuration_error)
+        ScanChecks(req).attach(job.report)
         job.update("FAILED")
         log_event(logging.WARNING, "SCAN_AUTHENTICATION_FAILED", scan_id=scan_id,
                   classification="AUTHENTICATION_CONFIGURATION_ERROR", stage="INITIALIZING")
@@ -5144,14 +5516,26 @@ async def create_scan(req: ScanRequest):
     }
 
 
+@app.post("/api/browser-comparisons")
+async def compare_scans(selection: BrowserComparison, request: Request):
+    jobs = [_scan_job_or_404(str(item), request) for item in selection.scan_ids]
+    if any(job.report is None or job.state not in TERMINAL_STATES for job in jobs):
+        raise HTTPException(409, "Choose completed scans with reports.")
+    if not jobs[0].comparison_scope or any(
+        job.comparison_scope != jobs[0].comparison_scope or job.owner != jobs[0].owner for job in jobs
+    ):
+        raise HTTPException(409, "Choose the same target, owner, credentials and scan settings.")
+    return compare_reports([job.report for job in jobs])
+
+
 @app.get("/api/scans/{scan_id}")
-async def scan_status(scan_id: str):
-    return _scan_job_or_404(scan_id).snapshot()
+async def scan_status(scan_id: str, request: Request):
+    return _scan_job_or_404(scan_id, request).snapshot()
 
 
 @app.get("/api/scans/{scan_id}/report")
-async def scan_report(scan_id: str):
-    job = _scan_job_or_404(scan_id)
+async def scan_report(scan_id: str, request: Request):
+    job = _scan_job_or_404(scan_id, request)
     if job.report is not None:
         return job.report
     if job.state == "FAILED":
@@ -5160,7 +5544,8 @@ async def scan_report(scan_id: str):
 
 
 @app.post("/api/scans/{scan_id}/cancel", status_code=202)
-async def cancel_scan(scan_id: str):
+async def cancel_scan(scan_id: str, request: Request):
+    _scan_job_or_404(scan_id, request)
     job = SCAN_REGISTRY.request_cancel(scan_id)
     if job is None:
         raise HTTPException(404, "Scan was not found or is no longer retained")
@@ -5170,6 +5555,7 @@ async def cancel_scan(scan_id: str):
 
 
 @app.post("/api/scan", deprecated=True)
-async def scan(req: ScanRequest):
+async def scan(req: ScanRequest, request: Request):
     """Backward-compatible synchronous endpoint; the UI uses /api/scans."""
+    authorize_scan(request, req)
     return await execute_scan(req)

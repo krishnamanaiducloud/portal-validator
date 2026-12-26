@@ -11,6 +11,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from app.logging_config import LOGGER, log_event
+from app.version import VALIDATOR_VERSION
 from app.main import (
     Authentication,
     ScanRequest,
@@ -53,7 +54,7 @@ def test_home_health_and_security_headers():
     assert "Know your portal" in response.text
     assert response.headers["x-frame-options"] == "DENY"
     assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
-    assert client.get("/healthz").json() == {"status": "ok", "version": "1.13.12"}
+    assert client.get("/healthz").json() == {"status": "ok", "version": VALIDATOR_VERSION}
 
 
 @pytest.mark.parametrize("max_pages", [5, 10, 40])

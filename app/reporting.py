@@ -6,14 +6,16 @@ import math
 from typing import Any
 from urllib.parse import urlparse
 
-from app.navigation import classify_navigation_error
+from app.navigation import browser_challenge_signal, classify_navigation_error
 from app.network import (
+    api_challenged,
     classify_post_observation,
     public_policy_classification,
     safe_api_identity,
     summarize_post_diagnostics,
     summarize_post_observation,
     summarize_route_api_coverage,
+    target_api_failure,
 )
 from app.security import sanitize_text, sanitize_url
 
@@ -31,6 +33,7 @@ LIMITED_OUTCOMES = frozenset({
     # view already displayed): not a failure, and nothing new to validate.
     "NO_OBSERVABLE_CHANGE",
     "EXTERNAL_DESTINATION_DISCOVERED",
+    "UNRESOLVED_REDIRECT",
 }) | ACCESS_OUTCOMES
 FAILURE_OUTCOMES = frozenset({
     "TLS_ERROR",
@@ -46,7 +49,7 @@ FAILURE_OUTCOMES = frozenset({
     "FAIL",
 })
 API_WARNING_TYPES = frozenset({
-    "API_REQUEST_CANCELED", "API_OBSERVATION_INCOMPLETE",
+    "API_REQUEST_CANCELED", "API_OBSERVATION_INCOMPLETE", "API_CHALLENGE_REQUIRED",
     "API_AUTHENTICATION_FAILURE", "API_AUTHORIZATION_FAILURE", "API_BAD_REQUEST",
     "API_CLIENT_ERROR", "API_CONFLICT", "API_CORS_FAILURE", "API_DNS_FAILURE",
     "API_NETWORK_FAILURE", "API_NOT_FOUND", "API_RATE_LIMITED", "API_REQUEST_FAILED",
@@ -61,6 +64,8 @@ _AUTHENTICATION_FAILURE_ALIASES = {
     "AUTH_CONFIGURATION_ERROR": "AUTHENTICATION_CONFIGURATION_ERROR",
 }
 _AUTHENTICATION_FAILURE_GUIDANCE = {
+    "UNRESOLVED_REDIRECT": "The server returned a redirect without a usable destination. Review its Location header.",
+    "BROWSER_UNAVAILABLE": "Install the selected Playwright engine and its OS dependencies, then repeat the browser check.",
     "AUTHENTICATION_BLOCKED": (
         "Review the blocked authentication transition and explicitly approved authentication hosts/endpoints. "
         "Preserve TLS, SSRF and read-only restrictions; do not broadly allow external destinations."
@@ -79,6 +84,7 @@ _AUTHENTICATION_FAILURE_GUIDANCE = {
     "IDENTITY_PROVIDER_UNAVAILABLE": "Check the approved identity provider's availability and network reachability; retry after service is restored.",
     "AUTHENTICATION_CONFIGURATION_ERROR": "Ask the operator to verify the configured authentication policy and selected session profile without sharing their contents.",
     "APPLICATION_NOT_READY": "Verify that the authenticated application shell renders and that configured readiness conditions are correct.",
+    "PAGE_RENDER_ERROR": "Check the starting page for a blank screen or a visible application error and review its required scripts and services.",
     "ACCESS_RESTRICTED": "The target denied access. Verify permission and any approved access requirements; HTTP 403 alone does not prove a missing login.",
     "CHALLENGE_REQUIRED": (
         "The site's bot protection challenged the automated browser. The validator never bypasses bot "
@@ -125,6 +131,11 @@ def create_authentication_error(
     orchestration gate must decide whether a failure is global.
     """
     category = _AUTHENTICATION_FAILURE_ALIASES.get(category, category)
+    if (
+        category in {"ACCESS_RESTRICTED", "HTTP_ERROR"} and http_status in {403, 429, 503}
+        and isinstance(endpoint, str) and browser_challenge_signal(endpoint)
+    ):
+        category = "CHALLENGE_REQUIRED"
     if category not in _AUTHENTICATION_FAILURE_GUIDANCE:
         category = "AUTHENTICATION_FAILED"
     safe_endpoint = None
@@ -256,6 +267,12 @@ def suggested_authentication_hosts(diagnostics: list[dict[str, Any]]) -> list[st
     })
 
 
+_ANONYMOUS_START_TIMEOUT_GUIDANCE = (
+    "The starting page did not respond within the page timeout. Check that the site is up and "
+    "reachable from the validator's network, then retry or raise the navigation timeout."
+)
+
+
 def apply_global_authentication_failure(
     report: dict[str, Any],
     error: dict[str, Any],
@@ -277,6 +294,13 @@ def apply_global_authentication_failure(
         duration_ms=error.get("duration_ms"),
     )
     category = safe_error["category"]
+    configuration = report.get("scan_configuration")
+    if (
+        category == "AUTHENTICATION_TIMEOUT" and isinstance(configuration, dict)
+        and configuration.get("authentication_mode") == "none"
+    ):
+        # No sign-in was configured, so the site itself did not answer in time.
+        safe_error["remediation"] = _ANONYMOUS_START_TIMEOUT_GUIDANCE
     output = {
         key: deepcopy(report[key]) for key in (
             "report_schema_version", "validator_version", "build_identity", "scan_id", "run_id",
@@ -287,6 +311,22 @@ def apply_global_authentication_failure(
         [], routes_discovered=0, routes_eligible=0, routes_queued=0,
         termination_reason=category, api_events=[],
     )
+    # Retain only the requested starting URL and the bootstrap verdict. A
+    # failed gate provides no application routes, even when a server replied.
+    if isinstance(output.get("target"), str):
+        output["target"] = sanitize_url(output["target"])
+        outcome = (
+            "FAILED" if category in FAILURE_OUTCOMES else
+            "UNVERIFIED" if category in {
+                "APPLICATION_NOT_READY", "AUTHENTICATION_CONFIGURATION_ERROR", "AUTHENTICATION_TIMEOUT",
+                "BROWSER_UNAVAILABLE", "UNRESOLVED_REDIRECT",
+            } else "BLOCKED"
+        )
+        output["start_page"] = {
+            "requested_url": output["target"], "status": safe_error["http_status"],
+            "page_outcome": outcome, "page_outcome_reason": category,
+        }
+        summary["page_outcomes"][outcome] = 1
     summary.update({
         "status": "FAILED", "scan_status": "FAILED", "authentication_status": "FAILED",
         "execution_status": "FAILED", "execution_complete": False,
@@ -322,7 +362,8 @@ def apply_global_authentication_failure(
             "routes_remaining", "routes_not_tested", "routes_tested", "tested_routes",
             "navigation_controls_discovered", "navigation_controls_activated", "navigation_controls_unresolved",
             "business_apis", "api_requests_observed", "api_responses_completed", "api_requests_blocked",
-            "api_requests_failed", "api_requests_incomplete", "api_requests_canceled", "api_requests_not_actively_tested",
+            "api_requests_failed", "api_requests_incomplete", "api_requests_canceled", "api_requests_challenged",
+            "api_requests_not_actively_tested",
             "not_tested_reason_counts",
         )},
     }
@@ -515,7 +556,7 @@ def build_findings(
                 "is limited; this response does not establish an authentication requirement."
             ),
         ))
-    elif status is not None and status >= 400:
+    elif status is not None and status >= 400 and classification not in ACCESS_OUTCOMES:
         if classification in AUTH_OUTCOMES:
             items.append(finding(
                 "AUTHENTICATION_REQUIRED",
@@ -574,6 +615,7 @@ FAILURE_DIMENSIONS = {
     "MAIN_DOCUMENT_FAILED": "NAVIGATION",
     "NAVIGATION_FAILURE": "NAVIGATION",
     "BLANK_PAGE": "RENDER",
+    "SOFT_404": "RENDER",
     "APPLICATION_ERROR_SURFACE": "RENDER",
     "PAGE_SCRIPT_ERROR": "CONSOLE",
     "RESOURCE_FAILED": "RESOURCES",
@@ -605,6 +647,8 @@ def structured_warning_reasons(
             code, component = "NON_CRITICAL_RESOURCE_FAILURE", "RESOURCES"
         elif original_code.startswith("LARGE_"):
             code, component = original_code, "RESOURCES"
+        elif original_code == "API_CHALLENGE_REQUIRED":
+            code, component = original_code, "API"
         elif original_code.startswith("API_"):
             code = (
                 "BACKGROUND_API_WARNING" if item.get("importance") == "BACKGROUND" else
@@ -675,6 +719,7 @@ def failure_metadata(
 
 def classify_page_result(
     *,
+    browser_engine: str = "chromium",
     url: str,
     status: int | None,
     error: str | None,
@@ -706,7 +751,13 @@ def classify_page_result(
         else:
             base_classification = "PASS"
 
-    if base_classification == "PASS" and render_classification:
+    if (
+        base_classification in {"HTTP_ERROR", "ACCESS_RESTRICTED", "AUTHORIZATION_DENIED"}
+        and status in {403, 429, 503}
+        and (render_classification == "CHALLENGE_REQUIRED" or browser_challenge_signal(url))
+    ):
+        base_classification = "CHALLENGE_REQUIRED"
+    elif base_classification == "PASS" and render_classification:
         base_classification = render_classification
     structured_findings = build_findings(
         classification=base_classification,
@@ -731,7 +782,7 @@ def classify_page_result(
     if classification == "TLS_ERROR":
         tls_status = "UNTRUSTED"
         tls_validation = "BROWSER"
-        tls_detail = "Chromium rejected the HTTPS certificate chain with strict verification enabled."
+        tls_detail = "The browser rejected the HTTPS certificate chain with strict verification enabled."
     elif loaded and urlparse(url).scheme == "https" and inherited_strict_tls:
         tls_status = "TRUSTED"
         tls_validation = "INHERITED_BROWSER"
@@ -742,7 +793,7 @@ def classify_page_result(
     elif loaded and urlparse(url).scheme == "https":
         tls_status = "TRUSTED"
         tls_validation = "BROWSER"
-        tls_detail = "HTTPS connection successfully validated by Chromium using strict certificate verification."
+        tls_detail = "The browser successfully validated the HTTPS connection with strict certificate verification."
     elif loaded:
         tls_status = "NOT_APPLICABLE"
         tls_validation = "NOT_APPLICABLE"
@@ -810,7 +861,7 @@ def classify_page_result(
         "category": category,
         "tls_status": tls_status,
         "tls_basis": (
-            "CHROMIUM_STRICT" if tls_validation == "BROWSER" else
+            f"{browser_engine.upper()}_STRICT" if tls_validation == "BROWSER" else
             "INHERITED_STRICT_BROWSER_CONTEXT" if tls_validation == "INHERITED_BROWSER" else
             tls_validation
         ),
@@ -926,15 +977,7 @@ def refresh_route_api_health(
     failure_reason, failure_dimension, failure_details = failure_metadata(
         classification, items, result.get("error"),
     )
-    failed_events = [
-        event for event in target_events
-        if (
-            event.get("error") and not event.get("request_canceled")
-            and event.get("lifecycle_status") != "INCOMPLETE"
-        ) or (
-            isinstance(event.get("status"), int) and event["status"] >= 400
-        )
-    ]
+    failed_events = [event for event in target_events if target_api_failure(event)]
     required_failures = sum(event.get("importance") == "REQUIRED" for event in failed_events)
     updated = dict(result)
     updated.update({
@@ -1036,6 +1079,7 @@ def _api_execution_evidence(event: dict[str, Any]) -> dict[str, bool]:
     ))
     return {
         "blocked": blocked,
+        "challenged": api_challenged(event),
         "canceled": canceled,
         "failed": failed,
         "responded": not blocked and bool(event.get("response_seen", has_status)),
@@ -1148,6 +1192,96 @@ def route_state(result: dict[str, Any]) -> str:
     return "NAVIGATION_ATTEMPTED"
 
 
+RENDER_FAILURE_TYPES = ("BLANK_PAGE", "SOFT_404", "APPLICATION_ERROR_SURFACE")
+SITE_RECOMMENDATION_CODES = frozenset({"SECURITY_RECOMMENDATION"})
+# The page verdict names its most telling warning: an uncaught script error,
+# then a broken resource or API, then generic console output and the rest.
+_WARNING_PRIORITY = (
+    "PAGE_SCRIPT_ERROR", "NON_CRITICAL_RESOURCE_FAILURE", "API_WARNING", "OPTIONAL_API_FAILURE",
+    "APPLICATION_STILL_BUSY", "SLOW_ROUTE", "CONSOLE_WARNING",
+)
+
+
+def _warning_rank(reason: dict[str, Any]) -> int:
+    original = reason.get("evidence", {}).get("original_code")
+    code = "PAGE_SCRIPT_ERROR" if original == "PAGE_SCRIPT_ERROR" else reason.get("code")
+    return _WARNING_PRIORITY.index(code) if code in _WARNING_PRIORITY else len(_WARNING_PRIORITY)
+
+
+def _page_outcome(row: dict[str, Any]) -> tuple[str, str]:
+    """Give each inventory row one verdict without losing its detailed classification."""
+    classification = _diagnostic_code(row.get("classification")) or "NOT_TESTED"
+    state = row.get("route_state") or route_state(row)
+    if state == "SKIPPED_OUT_OF_SCOPE":
+        return "OUT_OF_SCOPE", "VALIDATION_SKIPPED_OUT_OF_SCOPE"
+    if state in {"AUTHENTICATION_BLOCKED", "AUTHORIZATION_DENIED", "POLICY_BLOCKED"}:
+        return "BLOCKED", classification
+    if row.get("authentication_status") in AUTH_OUTCOMES:
+        return "BLOCKED", row["authentication_status"]
+    if classification in LIMITED_OUTCOMES or classification in {"NOT_TESTED", "SKIPPED"}:
+        return "UNVERIFIED", _diagnostic_code(row.get("coverage_reason")) or classification
+    if classification in FAILURE_OUTCOMES or row.get("validation_status") == "FAIL":
+        details = [item for item in row.get("failure_details") or [] if isinstance(item, dict)]
+        # What the visitor saw (a blank or "not found" page) explains a failure
+        # better than the route deadline the validator spent waiting for content.
+        rendered = next((item for item in details if item.get("type") in RENDER_FAILURE_TYPES), None)
+        if rendered is not None:
+            return "FAILED", _diagnostic_code(rendered.get("type")) or classification
+        if classification in {"VALIDATION_FAILED", "PAGE_RENDER_ERROR"} and details:
+            return "FAILED", _diagnostic_code(details[0].get("type")) or classification
+        return "FAILED", classification
+    if row.get("page_load_status") == "FAILED_TO_LOAD":
+        return "FAILED", "FAILED_TO_LOAD"
+    if row.get("application_ready") is False:
+        return "UNVERIFIED", "APPLICATION_NOT_READY"
+    if (
+        classification not in PASS_OUTCOMES or row.get("page_load_status") != "LOADED"
+        or row.get("validation_status") not in {"PASS", "WARNING"}
+    ):
+        return "UNVERIFIED", "NOT_TESTED"
+    if classification == "PASS_WITH_WARNINGS" or row["validation_status"] == "WARNING":
+        reasons = [item for item in row.get("warning_reasons") or [] if isinstance(item, dict)]
+        # Missing security headers are site-wide hardening advice, listed once in
+        # security_recommendations. They never make an otherwise healthy page a warning,
+        # and they never hide the page's own problem (a script error, a broken image).
+        page_reasons = [item for item in reasons if item.get("code") not in SITE_RECOMMENDATION_CODES]
+        if reasons and not page_reasons:
+            return "PASSED", "PASS"
+        reason = min(page_reasons, key=_warning_rank) if page_reasons else None
+        code = _diagnostic_code(reason.get("code")) if reason else None
+        original = _diagnostic_code((reason or {}).get("evidence", {}).get("original_code"))
+        if code == "OTHER_NON_BLOCKING_WARNING" or original == "PAGE_SCRIPT_ERROR":
+            code = original or code
+        return "WARNING", code or "PASS_WITH_WARNINGS"
+    # Policy skips are informational in the findings. Inherited header
+    # recommendations are site-wide advice and do not change a page's verdict.
+    if row.get("resource_status") == "WARNING":
+        return "WARNING", "RESOURCE_SKIPPED"
+    return "PASSED", "PASS"
+
+
+def summarize_page_outcomes(inventory: list[dict[str, Any]]) -> dict[str, int]:
+    """Annotate final browser results and unvisited destinations with disjoint outcomes."""
+    counts = dict.fromkeys(("PASSED", "WARNING", "FAILED", "BLOCKED", "UNVERIFIED", "OUT_OF_SCOPE"), 0)
+    for row in inventory:
+        row["page_outcome"], row["page_outcome_reason"] = _page_outcome(row)
+        if row.get("passed") and row["page_outcome"] not in {"PASSED", "WARNING"}:
+            row["passed"] = None
+        counts[row["page_outcome"]] += 1
+    return counts
+
+
+def page_progress(rows: list[dict[str, Any]]) -> dict[str, int]:
+    """Count mutually exclusive page verdicts, excluding transport-only failures."""
+    healthy = warnings = failed = 0
+    for row in rows:
+        outcome = row.get("page_outcome") or _page_outcome(row)[0]
+        healthy += outcome == "PASSED"
+        warnings += outcome == "WARNING"
+        failed += outcome == "FAILED" and (row.get("status") is not None or row.get("application_ready") is True)
+    return {"healthy": healthy, "warnings": warnings, "failed": failed, "validated": healthy + warnings + failed}
+
+
 def aggregate_report(
     results: list[dict[str, Any]],
     *,
@@ -1161,12 +1295,20 @@ def aggregate_report(
 ) -> dict[str, Any]:
     load_counts = Counter(result["page_load_status"] for result in results)
     classification_counts = Counter(result["classification"] for result in results)
-    validation_counts = Counter(result["validation_status"] for result in results)
-    passed_pages = sum(bool(result.get("passed")) for result in results)
-    failed_pages = sum(
-        result["page_load_status"] == "FAILED_TO_LOAD"
-        or result["classification"] in FAILURE_OUTCOMES
-        for result in results
+    # A provisional HTTP pass can become unverified or blocked after the
+    # readiness and authentication observers settle. Count final verdicts.
+    for result in results:
+        result["route_state"] = route_state(result)
+    outcomes = summarize_page_outcomes(results)
+    passed_pages = outcomes["PASSED"] + outcomes["WARNING"]
+    failed_pages = outcomes["FAILED"]
+    passed_with_warnings = sum(
+        row["classification"] == "PASS_WITH_WARNINGS" and row["page_outcome"] in {"PASSED", "WARNING"}
+        for row in results
+    )
+    validation_counts = Counter(
+        "NOT_TESTED" if row["page_outcome"] in {"BLOCKED", "UNVERIFIED", "OUT_OF_SCOPE"}
+        else row["validation_status"] for row in results
     )
     discovered_count = routes_discovered if routes_discovered is not None else len(results)
     eligible_count = routes_eligible if routes_eligible is not None else discovered_count
@@ -1185,6 +1327,8 @@ def aggregate_report(
         classification = result["classification"]
         if classification in AUTH_OUTCOMES:
             coverage_reasons["AUTHENTICATION_INCOMPLETE"] += 1
+        elif classification == "AUTHORIZATION_DENIED":
+            coverage_reasons["ACCESS_RESTRICTED"] += 1
         elif classification in ACCESS_OUTCOMES:
             coverage_reasons[classification] += 1
         elif classification in LIMITED_OUTCOMES:
@@ -1230,8 +1374,12 @@ def aggregate_report(
     incomplete_api_requests = sum(item["incomplete"] for item in api_evidence)
     if incomplete_api_requests:
         coverage_reasons["API_OBSERVATION_INCOMPLETE"] = incomplete_api_requests
+    challenged_api_requests = sum(item["challenged"] for item in api_evidence)
+    if challenged_api_requests:
+        coverage_reasons["API_CHALLENGE_REQUIRED"] = challenged_api_requests
     application_routes_validated = sum(
         result["page_load_status"] == "LOADED"
+        and result["page_outcome"] not in {"BLOCKED", "UNVERIFIED", "OUT_OF_SCOPE"}
         and result.get("application_ready") is not False
         and result.get("authentication_status") not in {"AUTHENTICATION_BLOCKED", "AUTHENTICATION_REQUIRED"}
         and result["classification"] not in AUTH_OUTCOMES | LIMITED_OUTCOMES
@@ -1275,8 +1423,8 @@ def aggregate_report(
         "passed_pages": passed_pages,
         "passed": passed_pages,
         "pass": passed_pages,
-        "clean_pass_pages": classification_counts["PASS"],
-        "pass_with_warnings": classification_counts["PASS_WITH_WARNINGS"],
+        "clean_pass_pages": passed_pages - passed_with_warnings,
+        "pass_with_warnings": passed_with_warnings,
         "auth_required_pages": classification_counts["AUTH_REQUIRED"] + classification_counts["AUTHENTICATION_REQUIRED"],
         "authentication_blocked_pages": classification_counts["AUTHENTICATION_BLOCKED"],
         "session_expired_pages": classification_counts["SESSION_EXPIRED"],
@@ -1307,9 +1455,9 @@ def aggregate_report(
         "routes_skipped": skipped_count,
         "not_tested_reason_counts": not_tested_reason_counts,
         "healthy_routes": passed_pages,
-        "routes_with_warnings": classification_counts["PASS_WITH_WARNINGS"],
+        "routes_with_warnings": passed_with_warnings,
         "auth_issues": sum(classification_counts[item] for item in AUTH_OUTCOMES),
-        "access_issues": sum(classification_counts[item] for item in ACCESS_OUTCOMES),
+        "access_issues": sum(classification_counts[item] for item in ACCESS_OUTCOMES | {"AUTHORIZATION_DENIED"}),
         "access_restricted_pages": classification_counts["ACCESS_RESTRICTED"],
         "challenge_required_pages": classification_counts["CHALLENGE_REQUIRED"],
         "api_failures": sum(int(result.get("api_failures", 0)) for result in results),
@@ -1326,20 +1474,21 @@ def aggregate_report(
         "api_requests_responded": sum(item["responded"] for item in api_evidence),
         "api_responses_completed": sum(item["completed"] for item in api_evidence),
         "api_requests_blocked": sum(item["blocked"] for item in api_evidence),
+        "api_requests_challenged": challenged_api_requests,
         "api_requests_canceled": sum(item["canceled"] for item in api_evidence),
         "api_requests_incomplete": incomplete_api_requests,
         "api_http_failures": sum(
-            not evidence["blocked"]
+            not evidence["blocked"] and not evidence["challenged"]
             and isinstance(event.get("status"), int) and not isinstance(event.get("status"), bool)
             and 400 <= event["status"] < 600
             for event, evidence in zip(observed_api_requests.values(), api_evidence)
         ),
         "api_requests_failed": sum(
-            evidence["failed"] or (
+            not evidence["challenged"] and (evidence["failed"] or (
                 not evidence["blocked"]
                 and isinstance(event.get("status"), int)
                 and 400 <= event["status"] < 600
-            )
+            ))
             for event, evidence in zip(observed_api_requests.values(), api_evidence)
         ),
         "api_requests_not_actively_tested": len(api_evidence),
@@ -1410,18 +1559,13 @@ def aggregate_report(
         "eligible_reconciled": (
             validated_count + not_tested_count + skipped_count == eligible_count
         ),
-        "warnings_are_subset_of_passed": (
-            classification_counts["PASS_WITH_WARNINGS"] <= passed_pages
-        ),
+        "warnings_are_subset_of_passed": passed_with_warnings <= passed_pages,
     }
     if not all(invariants.values()):
         raise ValueError("Report counters are internally inconsistent")
     summary["counter_invariants"] = invariants
     # Route states separate discovery from browser evidence of validation.
-    states: Counter[str] = Counter()
-    for result in results:
-        result["route_state"] = route_state(result)
-        states[result["route_state"]] += 1
+    states = Counter(result["route_state"] for result in results)
     states["DISCOVERED"] = max(0, discovered_count - len(results))
     summary["route_states"] = {state: states.get(state, 0) for state in ROUTE_STATES}
     summary["routes_visited"] = len(results)
@@ -1434,6 +1578,8 @@ def aggregate_report(
         states["NAVIGATION_FAILED"] + states["TIMEOUT"] + states["INCOMPLETE"]
         + states["NAVIGATION_ATTEMPTED"] + states["RENDERED"]
     )
+    summary["page_outcomes"] = outcomes
+    summary["page_outcomes"]["UNVERIFIED"] += not_tested_count + skipped_count
     return summary
 
 
@@ -1469,6 +1615,8 @@ def request_failure_types(event: dict[str, Any]) -> list[str]:
     evidence = _api_execution_evidence(event)
     if evidence["blocked"]:
         return ["POLICY_BLOCKED"]
+    if evidence["challenged"]:
+        return []
     types = []
     status = event.get("status")
     if isinstance(status, int) and not isinstance(status, bool) and 400 <= status < 600:
@@ -1509,13 +1657,9 @@ def navigation_coverage(
         "safe_candidates": summary.get("routes_eligible", len(inventory)),
         "visited_views": len(results),
         "validated_views": summary.get("application_routes_validated", 0),
-        "successful_views": sum(
-            bool(result.get("passed")) and result.get("classification") in PASS_OUTCOMES
-            and result.get("application_ready") is not False
-            for result in results
-        ),
+        "successful_views": summary.get("healthy_routes", 0),
         "menus_expanded": sum(recorded_menu_counts) if recorded_menu_counts else None,
-        "failed_views": summary.get("failed_pages", 0),
+        "failed_views": page_progress(results)["failed"],
         "skipped_unsafe_controls": summary.get("unsafe_actions_skipped", 0),
         "unreachable_views": sum(result.get("page_load_status") == "FAILED_TO_LOAD" for result in results),
         "authentication_blocked_views": auth_blocked,
@@ -1603,14 +1747,16 @@ def build_coverage_dimensions(
     incomplete = int(summary.get("api_requests_incomplete", 0))
     canceled = int(summary.get("api_requests_canceled", 0))
     blocked = int(summary.get("api_requests_blocked", 0))
+    challenged = int(summary.get("api_requests_challenged", 0))
     api_status = (
         "NOT_OBSERVED" if not observed else
-        "PARTIAL" if incomplete or canceled else "POLICY_LIMITED" if blocked else "OBSERVED"
+        "PARTIAL" if incomplete or canceled or challenged else "POLICY_LIMITED" if blocked else "OBSERVED"
     )
     api_reason = (
         "No API requests were observed; this is not evidence that the portal has no APIs."
         if not observed else
-        f"Passive observation recorded {observed} requests, {incomplete} unfinished, {canceled} canceled and {blocked} policy-blocked. "
+        f"Passive observation recorded {observed} requests, {incomplete} unfinished, {canceled} canceled, "
+        f"{challenged} challenged and {blocked} policy-blocked. "
         "API health is reported separately; unobserved endpoints and total API coverage remain unknown."
     )
     return {
@@ -1648,6 +1794,9 @@ def aggregate_api_inventory(results: list[dict[str, Any]]) -> list[dict[str, Any
                 "calls": 0,
                 "allowed_calls": 0,
                 "blocked_calls": 0,
+                "challenged_calls": 0,
+                "challenge_status_counts": Counter(),
+                "_completed_challenges": 0,
                 "observed_calls": 0,
                 "sent_calls": 0,
                 "responded_calls": 0,
@@ -1715,10 +1864,12 @@ def aggregate_api_inventory(results: list[dict[str, Any]]) -> list[dict[str, Any
             item["responded_calls"] += evidence["responded"]
             item["completed_calls"] += evidence["completed"]
             item["canceled_calls"] += canceled
-            item["failed_calls"] += evidence["failed"]
+            item["failed_calls"] += evidence["failed"] and not evidence["challenged"]
             item["incomplete_calls"] += evidence["incomplete"]
             if evidence["blocked"]:
                 item["validation_reasons"]["BLOCKED_BY_POLICY"] += 1
+            elif evidence["challenged"]:
+                item["validation_reasons"]["CHALLENGE_REQUIRED"] += 1
             elif canceled:
                 item["validation_reasons"]["REQUEST_CANCELED"] += 1
             elif evidence["failed"]:
@@ -1769,15 +1920,23 @@ def aggregate_api_inventory(results: list[dict[str, Any]]) -> list[dict[str, Any
                 else event.get("allowed_by_policy", True)
             )
             status = event.get("status")
+            if isinstance(status, int) and 200 <= status < 600:
+                item[f"status_{status // 100}xx"] += 1
+                item["response_statuses"][str(status)] += 1
+                if status >= 400 and not evidence["challenged"]:
+                    item["validation_reasons"][f"HTTP_{status}"] += 1
+            if evidence["challenged"]:
+                # Retain HTTP/lifecycle evidence, but neither success nor
+                # failure of the origin API can be inferred from an interstitial.
+                item["challenged_calls"] += 1
+                item["_completed_challenges"] += evidence["completed"]
+                if isinstance(status, int):
+                    item["challenge_status_counts"][str(status)] += 1
+                continue
             item["failure_count"] += bool(
                 (isinstance(status, int) and 400 <= status < 600)
                 or evidence["failed"]
             )
-            if isinstance(status, int) and 200 <= status < 600:
-                item[f"status_{status // 100}xx"] += 1
-                item["response_statuses"][str(status)] += 1
-                if status >= 400:
-                    item["validation_reasons"][f"HTTP_{status}"] += 1
             if canceled:
                 item["failure_classifications"]["REQUEST_CANCELED"] += 1
             elif evidence["failed"] and not evidence["responded"]:
@@ -1817,6 +1976,11 @@ def aggregate_api_inventory(results: list[dict[str, Any]]) -> list[dict[str, Any
         failure_types = dict(item.pop("failure_types"))
         lifecycle_status_counts = dict(item.pop("lifecycle_status_counts"))
         target_failures = item["failure_count"]
+        item["challenge_status_counts"] = dict(item["challenge_status_counts"])
+        challenged = item["challenged_calls"]
+        completed = item["completed_calls"] - item.pop("_completed_challenges")
+        server_failure = failure_types.get("HTTP_5XX") or item["network_failures"]
+        client_failure = failure_types.get("HTTP_4XX") or item["response_body_failures"]
         status_counts = {
             "2xx": item["status_2xx"],
             "3xx": item["status_3xx"],
@@ -1825,8 +1989,10 @@ def aggregate_api_inventory(results: list[dict[str, Any]]) -> list[dict[str, Any
             "network": item["network_failures"],
         }
         observation_outcome = (
-            "FAILED" if item["status_5xx"] or item["network_failures"] else
-            "WARNING" if item["status_4xx"] or item["response_body_failures"] else
+            "FAILED" if server_failure else
+            "WARNING" if client_failure else
+            "CHALLENGE_REQUIRED" if challenged and not completed else
+            "WARNING" if challenged else
             "BLOCKED_BY_VALIDATOR"
             if item["blocked_calls"] and not item["allowed_calls"] else
             "WARNING" if item["blocked_calls"] else
@@ -1836,15 +2002,17 @@ def aggregate_api_inventory(results: list[dict[str, Any]]) -> list[dict[str, Any
         )
         validation_status = (
             "BLOCKED" if item["blocked_calls"] and not item["allowed_calls"] else
-            "FAILED" if item["status_4xx"] or item["status_5xx"] or item["network_failures"] or item["response_body_failures"] else
+            "FAILED" if target_failures else
+            "BLOCKED" if challenged and not completed else
             "INCOMPLETE" if item["incomplete_calls"] or item["canceled_calls"] else
-            "PARTIALLY_VALIDATED" if item["blocked_calls"] and item["completed_calls"] else
+            "PARTIALLY_VALIDATED" if (item["blocked_calls"] or challenged) and completed else
             "VALIDATED" if item["completed_calls"] else
             "OBSERVED" if item["observed_calls"] else
             "NOT_TESTED"
         )
         reason_messages = {
             "BLOCKED_BY_POLICY": "The validator blocked this request under the configured safety policy.",
+            "CHALLENGE_REQUIRED": "An access challenge prevented validation of the application API response.",
             "REQUEST_CANCELED": "The browser canceled this request before response completion.",
             "TRANSPORT_FAILURE": "The request failed before an HTTP response was observed.",
             "RESPONSE_BODY_FAILURE": "HTTP response headers arrived, but the response failed before completion.",
@@ -1922,9 +2090,10 @@ def aggregate_api_inventory(results: list[dict[str, Any]]) -> list[dict[str, Any
                 else observation_outcome
             ),
             "health": (
-                "FAILED" if item["status_5xx"] or item["network_failures"] else
-                "DEGRADED" if item["status_4xx"] or item["response_body_failures"] else
-                "INCOMPLETE" if item["incomplete_calls"] or item["canceled_calls"] else
+                "FAILED" if server_failure else
+                "DEGRADED" if client_failure else
+                "NOT_TESTED" if challenged and not completed else
+                "INCOMPLETE" if challenged or item["incomplete_calls"] or item["canceled_calls"] else
                 "NOT_EXECUTED" if not item["completed_calls"] else
                 "HEALTHY"
             ),

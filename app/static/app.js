@@ -1,4 +1,4 @@
-const FRONTEND_VERSION = '1.13.12';
+const FRONTEND_VERSION = '1.13.15.6-patched';
 // The server pins this exact deferred script with SRI and a hash-versioned URL.
 // Capture currentScript now; it is unavailable in subsequent async callbacks.
 const frontendScript = document.currentScript;
@@ -44,13 +44,16 @@ function assertCurrentScan(generation, scanId = null) {
 
 function clearReportResults() {
   lastReport = null;
+  comparisonVersion++;
+  byId('comparison-data').replaceChildren();
+  byId('comparison-message').textContent = '';
   results.hidden = true;
   delete results.dataset.scanId;
   closeRouteResultsFullscreen();
   closeRouteInspector(false);
   byId('evidence-panel').hidden = true;
   byId('authentication-failure').hidden = true;
-  ['summary','coverage','coverage-dimensions','result-list','api-list','resource-list',
+  ['summary','coverage','coverage-dimensions','page-outcomes','start-page-status','result-list','api-list','resource-list',
     'resource-summary','failed-endpoint-list','security-list','security-raw','raw-report',
     'navigation-coverage-metrics','navigation-tree','scan-diagnostics-content',
     'authentication-diagnostic-list','authentication-failure-details','evidence-content'].forEach((id) => byId(id).replaceChildren());
@@ -163,8 +166,8 @@ const escapeHtml = (value) => String(value ?? '').replace(/[&<>'"]/g, (char) => 
 const splitList = (value) => value.split(',').map((item) => item.trim()).filter(Boolean);
 const statusClass = (value) => String(value || 'NOT_TESTED').toLowerCase().replaceAll('_', '-');
 const authOutcomes = new Set(['AUTH_REQUIRED','AUTHENTICATION_REQUIRED','AUTHENTICATION_BLOCKED','AUTH_FAILED','AUTH_TIMEOUT','MFA_REQUIRED','SESSION_EXPIRED']);
-const accessOutcomes = new Set(['ACCESS_RESTRICTED','CHALLENGE_REQUIRED']);
-const failureOutcomes = new Set(['TLS_ERROR','DNS_ERROR','NETWORK_ERROR','HTTP_ERROR','AUTHORIZATION_DENIED','TIMEOUT','ACTIVATION_TIMEOUT','NAVIGATION_ERROR','VALIDATION_FAILED','PAGE_RENDER_ERROR','FAIL']);
+const accessOutcomes = new Set(['ACCESS_RESTRICTED','CHALLENGE_REQUIRED','AUTHORIZATION_DENIED']);
+const failureOutcomes = new Set(['TLS_ERROR','DNS_ERROR','NETWORK_ERROR','HTTP_ERROR','TIMEOUT','ACTIVATION_TIMEOUT','NAVIGATION_ERROR','VALIDATION_FAILED','PAGE_RENDER_ERROR','FAIL']);
 const NAVIGATION_OUTCOME_LABELS = {DOCUMENT_NAVIGATION:'Page load',HISTORY_NAVIGATION:'History route',HASH_NAVIGATION:'Hash route',
   IN_PAGE_ACTIVATION:'In-page view',DIALOG_ACTIVATION:'Dialog',OVERLAY_ACTIVATION:'Popover',POPUP_NAVIGATION:'New tab',
   IFRAME_NAVIGATION:'Frame',EXTERNAL_NAVIGATION:'External',NO_OBSERVABLE_CHANGE:'No change',POLICY_BLOCKED:'Blocked',
@@ -181,6 +184,7 @@ function displayedSortValue(value) {
 }
 
 function routeSortValue(item, key) {
+  if (key === 'classification') return item.page_outcome || item.classification;
   if (key === 'route_name') return item.route_name || item.route_label;
   if (key === 'display_path') return routeDisplay(item).path;
   if (key === 'navigation_hierarchy') return item.navigation_hierarchy?.length ? item.navigation_hierarchy.join(' › ') : [item.parent_route_name,item.route_name || item.route_label].filter(Boolean).join(' › ');
@@ -306,9 +310,9 @@ const tableColumns = {
     ['traffic_class','Traffic class','Purpose of the traffic from metadata only: authentication, business API, configuration/bootstrap, static asset, third-party dependency, or unknown.'],
   ],
   route: [
-    ['classification','Status','PASS and PASS_WITH_WARNINGS both count as healthy routes.'],
+    ['classification','Outcome','Passed means all enabled page checks passed without warnings. Blocked and unverified pages have no confirmed health result.'],
     ['route_name','Route Name','Route name derived from navigation labels or safe metadata.'],
-    ['display_path','Path','Sanitized logical portal route.',true],
+    ['display_path','Page URL','Sanitized page URL, with the original request shown after a redirect.',true],
     ['navigation_type','Navigation','How the route was activated.'],
     ['status','Document HTTP','Main-document HTTP response, or N/A for a same-document SPA transition.'],
     ['load_ms','Time','Application performance time, excluding intentional validator observation; inspect route timings for the precise basis.'],
@@ -597,11 +601,100 @@ function updateAriaSort(selector, state, attribute) {
   });
 }
 
+const PAGE_OUTCOMES = {
+  PASSED:       {label:'Passed', filter:'PASS', tone:'good'},
+  WARNING:      {label:'Warnings', filter:'PASS_WITH_WARNINGS', tone:'warning'},
+  FAILED:       {label:'Failed', filter:'failure', tone:'bad'},
+  BLOCKED:      {label:'Blocked', filter:'blocked', tone:'warning'},
+  UNVERIFIED:   {label:'Unverified', filter:'unverified', tone:'muted'},
+  OUT_OF_SCOPE: {label:'Out of scope', filter:'out-of-scope', tone:'muted'},
+};
+const pageOutcomeFilters = new Set(Object.values(PAGE_OUTCOMES).map(({filter}) => filter));
+
+function clearRouteDrilldown() {
+  routeStateFilter = '';
+  activeDrilldown = 'all';
+  document.querySelectorAll('.state-filter.active,.metric.selected').forEach((button) => button.classList.remove('active', 'selected'));
+}
+
+function renderPageOutcomes(report) {
+  const group = byId('page-outcomes');
+  const counts = report.summary.page_outcomes;
+  const inventory = report.route_inventory || report.results || [];
+  group.hidden = !counts || !inventory.length;
+  byId('page-results').hidden = Boolean(report.start_page && !inventory.length);
+  for (const value of ['blocked', 'unverified']) {
+    byId('result-filter').querySelector(`option[value="${value}"]`).hidden = group.hidden;
+  }
+  group.replaceChildren();
+  if (group.hidden) return;
+  for (const [code, {label,filter,tone}] of Object.entries({ALL:{label:'All',filter:'all',tone:'info'}, ...PAGE_OUTCOMES})) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.dataset.pageOutcome = code;
+    button.dataset.filter = filter;
+    button.setAttribute('aria-controls','result-list');
+    const count = code === 'ALL' ? inventory.length : counts[code] || 0;
+    button.innerHTML = `<span class="chip chip-${tone}">${escapeHtml(count)}</span> ${label}`;
+    button.addEventListener('click', () => {
+      clearRouteDrilldown();
+      byId('result-search').value = '';
+      byId('navigation-filter').value = 'all';
+      byId('result-filter').value = filter;
+      renderRows();
+    });
+    group.append(button);
+  }
+}
+
+function pageReason(item) {
+  const reasons = {
+    NOT_TESTED_MAX_ROUTES:'Page limit reached', SKIPPED_MAX_DEPTH:'Depth limit reached',
+    SKIPPED_MAX_NAVIGATION_ACTIONS:'Navigation action limit reached',
+    NOT_TESTED_TIMEOUT:'Scan timed out', NOT_TESTED_CANCELLED:'Scan cancelled',
+    VALIDATION_SKIPPED_OUT_OF_SCOPE:'Outside the approved hosts',
+    CHALLENGE_REQUIRED:'Browser challenge', ACCESS_RESTRICTED:'Access restricted',
+    AUTHORIZATION_DENIED:'Permission denied', AUTH_REQUIRED:'Sign-in required',
+    RESOURCE_SKIPPED:'A resource could not be checked', SECURITY_RECOMMENDATION:'Review security headers',
+    HTTP_ERROR:'HTTP error', API_SERVER_ERROR:'API server error', TLS_ERROR:'TLS verification failed',
+    BLANK_PAGE:'The page is blank', SOFT_404:'The page says it was not found',
+    PAGE_SCRIPT_ERROR:'Uncaught script error', NON_CRITICAL_RESOURCE_FAILURE:'A resource failed to load',
+  };
+  const code = item.page_outcome_reason || item.classification;
+  // Describe the reason the verdict names, not whichever finding happens to be first.
+  const named = (item.failure_details || []).find((detail) => detail.type === code)?.message
+    || (item.warning_reasons || []).find((reason) => reason.code === code || reason.evidence?.original_code === code)?.description;
+  const description = item.page_outcome === 'WARNING' || named ? named
+    : item.failure_reason || item.warning_reasons?.[0]?.description;
+  if (description && description !== code) return description;
+  return reasons[code] || String(code || '').replaceAll('_',' ').toLowerCase();
+}
+
+function pageStatusMarkup(item) {
+  const outcome = PAGE_OUTCOMES[item.page_outcome];
+  if (!outcome) {
+    const failure = item.failure_reason ? `<small class="failure-reason"><b>${escapeHtml(item.failure_dimension || 'VALIDATION')}</b>${escapeHtml(item.failure_reason)}</small>` : '';
+    return `<span class="outcome-badge ${statusClass(item.classification)}">${escapeHtml(item.classification)}</span>${failure}`;
+  }
+  const code = item.page_outcome_reason || item.classification;
+  const detail = item.page_outcome === 'PASSED' ? '' : `<small class="page-reason">${escapeHtml(pageReason(item))}</small>`;
+  return `<span class="outcome-badge chip chip-${outcome.tone}" title="${escapeHtml(code)}">${outcome.label}</span>${detail}`;
+}
+
+function hasTestedPageVerdict(item) {
+  return ['PASSED', 'WARNING'].includes(item.page_outcome)
+    || (item.page_outcome === 'FAILED' && (item.status != null || item.application_ready === true));
+}
+
 function matchesOutcome(item, filter) {
   if (filter === 'all') return true;
+  if (item.page_outcome && pageOutcomeFilters.has(filter)) {
+    return PAGE_OUTCOMES[item.page_outcome]?.filter === filter;
+  }
   if (filter === 'failure') return failureOutcomes.has(item.classification) || item.page_load_status === 'FAILED_TO_LOAD';
   if (filter === 'auth') return authOutcomes.has(item.classification);
   if (filter === 'access') return accessOutcomes.has(item.classification);
+  if (filter === 'not-tested' && item.page_outcome) return !['OUT_OF_SCOPE','BLOCKED'].includes(item.page_outcome) && !hasTestedPageVerdict(item);
   if (filter === 'not-tested') return item.validation_status === 'NOT_TESTED' || item.page_load_status === 'NOT_TESTED';
   if (filter === 'out-of-scope') return item.route_state === 'SKIPPED_OUT_OF_SCOPE';
   if (filter === 'no-change') return item.route_state === 'NO_OBSERVABLE_CHANGE';
@@ -610,6 +703,9 @@ function matchesOutcome(item, filter) {
 
 function matchesDrilldown(item) {
   if (['all','discovered'].includes(activeDrilldown)) return true;
+  if (activeDrilldown === 'validated' && item.page_outcome) return hasTestedPageVerdict(item);
+  if (activeDrilldown === 'healthy' && item.page_outcome) return item.page_outcome === 'PASSED';
+  if (activeDrilldown === 'warnings' && item.page_outcome) return item.page_outcome === 'WARNING';
   if (activeDrilldown === 'validated') return item.validation_status !== 'NOT_TESTED' && item.page_load_status !== 'NOT_TESTED' && item.classification !== 'SKIPPED';
   if (activeDrilldown === 'healthy') return passOutcomes.has(item.classification);
   if (activeDrilldown === 'warnings') return item.classification === 'PASS_WITH_WARNINGS';
@@ -641,7 +737,7 @@ function detailSection(title, value) {
 // credential form inputs, browser storage, or an arbitrary full route object.
 function routeDiagnostics(item) {
   return {
-    overview: {route_name:item.route_name || item.route_label,classification:item.classification,route_state:item.route_state,navigation_outcome:item.navigation_outcome,timeout_diagnostics:item.timeout_diagnostics,validation_status:item.validation_status,application_ready:item.application_ready,application_readiness:item.application_readiness,access_status:item.access_status,coverage_detail:item.coverage_detail,warning_reasons:routeWarnings(item),finding_details:item.finding_details},
+    overview: {route_name:item.route_name || item.route_label,page_outcome:item.page_outcome,page_outcome_reason:item.page_outcome_reason,classification:item.classification,route_state:item.route_state,navigation_outcome:item.navigation_outcome,timeout_diagnostics:item.timeout_diagnostics,validation_status:item.validation_status,application_ready:item.application_ready,application_readiness:item.application_readiness,access_status:item.access_status,coverage_detail:item.coverage_detail,warning_reasons:routeWarnings(item),finding_details:item.finding_details},
     page_load: {status:item.page_load_status,http_status:item.http_status_display ?? item.status ?? null,render_status:item.render_status,failure_dimension:item.failure_dimension,failure_reason:item.failure_reason},
     navigation: {requested_url:item.requested_url,discovered_url:item.discovered_url,final_url:item.final_url,redirects:item.redirects,type:item.navigation_type,status:item.navigation_status,identity:{route_id:item.route_id,view_type:item.view_type,parent_route_id:item.parent_route_id,parent_route_name:item.parent_route_name,navigation_hierarchy:item.navigation_hierarchy,canonical_route:item.canonical_route,display_path:item.display_path,origin:item.origin,host:item.host,pathname:item.pathname,query_sanitized:item.query_sanitized,fragment:item.fragment,spa_route:item.spa_route,route_name:item.route_name,route_name_source:item.route_name_source,route_name_confidence:item.route_name_confidence,discovery_sources:item.discovery_sources,duplicate_discovery_count:item.duplicate_discovery_count,depth:item.depth}},
     authentication: {status:item.authentication_status,stage:item.authentication_stage,observation:item.authentication_observation || item.auth_observation},
@@ -729,6 +825,11 @@ function downloadDiagnostics(value, filename) {
 }
 
 function routeWarnings(item) {
+  if (item.page_outcome === 'WARNING' && !item.warning_reasons?.length && item.page_outcome_reason) {
+    // Inherited security-header recommendations and skipped resources may
+    // have a warning on this view without a second finding on the document.
+    return [{code:item.page_outcome_reason, description:pageReason(item), severity:'WARNING'}];
+  }
   if (item.classification === 'PASS') return [];
   if (Array.isArray(item.warning_reasons)) return item.warning_reasons;
   // Compatibility for saved reports generated before structured warning reasons.
@@ -760,8 +861,14 @@ function renderRows() {
   const query = byId('result-search').value.trim().toLowerCase();
   const filter = byId('result-filter').value;
   const navigationFilter = byId('navigation-filter').value;
+  byId('page-outcomes').querySelectorAll('button').forEach((button) => {
+    button.setAttribute('aria-pressed', String(button.dataset.filter === filter && !routeStateFilter && activeDrilldown === 'all'));
+  });
   let rows = [...(lastReport.route_inventory || lastReport.results || [])].map((item) => ({...item, warning_findings:routeWarnings(item).length, console_count:(item.console_errors?.length || 0) + (item.page_errors?.length || 0)})).filter((item) => {
-    const haystack = `${item.url} ${item.route_name || ''} ${item.display_path || ''} ${item.document_title || item.title || ''} ${item.navigation_label || item.route_label || ''} ${(item.navigation_hierarchy || []).join(' ')} ${routeDiscoverySources(item)} ${item.classification} ${item.failure_reason || ''}`.toLowerCase();
+    const haystack = [item.url,item.requested_url,item.final_url,item.route_name,item.display_path,item.document_title || item.title,
+      item.navigation_label || item.route_label,...(item.navigation_hierarchy || []),routeDiscoverySources(item),
+      item.status,item.http_status_display,item.classification,item.page_outcome,item.page_outcome_reason,
+      item.page_outcome_reason?.replaceAll('_',' '),item.failure_reason,query && pageReason(item)].join(' ').toLowerCase();
     return (!query || haystack.includes(query)) && matchesOutcome(item, filter) && matchesDrilldown(item) && (navigationFilter === 'all' || item.navigation_type === navigationFilter || item.navigation_outcome === navigationFilter)
       && (!routeStateFilter || item.route_state === routeStateFilter);
   });
@@ -776,14 +883,15 @@ function renderRows() {
   closeRouteInspector(false);
   byId('result-list').innerHTML = rows.map((item) => {
     const route = routeDisplay(item);
-    const failure = item.failure_reason ? `<small class="failure-reason"><b>${escapeHtml(item.failure_dimension || 'VALIDATION')}</b>${escapeHtml(item.failure_reason)}</small>` : '';
+    const requested = item.requested_url && item.final_url && item.requested_url !== item.final_url
+      ? `<small class="requested-url">Requested ${escapeHtml(item.requested_url)}</small>` : '';
     const hierarchy = item.navigation_hierarchy?.length ? item.navigation_hierarchy.join(' › ') : [item.parent_route_name,item.route_name || item.route_label].filter(Boolean).join(' › ');
     const dimension = (value) => `<span class="dimension-state ${statusClass(value)}">${escapeHtml(value || 'NOT_TESTED')}</span>`;
-    return `<tr class="route-row outcome-${statusClass(item.classification)}"><td><span class="outcome-badge ${statusClass(item.classification)}">${escapeHtml(item.classification)}</span>${failure}</td><td class="route-name-cell"><strong>${escapeHtml(item.route_name || item.route_label || 'Unnamed route')}</strong><small>${escapeHtml(item.route_name_source || 'FALLBACK')}</small></td><td class="route-cell"><span>${escapeHtml(route.host)}</span><code>${escapeHtml(route.path)}</code></td><td class="navigation-cell">${outcomeChip(item)}<small>${escapeHtml(item.navigation_type || 'DOCUMENT_NAVIGATION')}</small></td><td><strong class="http-status">${escapeHtml(item.http_status_display ?? item.status ?? 'N/A')}</strong></td><td><span class="time-value ${item.slow ? 'slow' : ''}">${escapeHtml(item.load_ms ?? '—')} ms</span></td><td>${dimension(item.api_status)}</td><td>${dimension(item.resource_status)}</td><td>${dimension(item.console_status)}</td><td>${dimension(item.authentication_status)}</td><td>${dimension(item.tls_status)}</td><td><strong>${escapeHtml(item.warning_findings || 0)}</strong></td><td><button type="button" class="secondary route-inspect" aria-expanded="false" aria-controls="route-inspector" aria-label="Inspect ${escapeHtml(item.route_name || item.display_path || 'route')}">Inspect</button></td><td class="route-hierarchy-cell">${escapeHtml(hierarchy || 'Not recorded')}${item.parent_route_name ? `<small>Parent: ${escapeHtml(item.parent_route_name)}</small>` : ''}<small>${escapeHtml(item.spa_route || item.route_id || '')}</small></td><td class="route-discovery-cell">${escapeHtml(routeDiscoverySources(item))}</td><td class="route-state-cell">${stateChip(item.route_state)}</td></tr>`;
+    return `<tr class="route-row outcome-${statusClass(item.classification)}"><td>${pageStatusMarkup(item)}</td><td class="route-name-cell"><strong>${escapeHtml(item.route_name || item.route_label || 'Unnamed route')}</strong><small>${escapeHtml(item.route_name_source || 'FALLBACK')}</small></td><td class="route-cell"><span>${escapeHtml(item.origin || route.host)}</span><code>${escapeHtml(route.path)}</code>${requested}</td><td class="navigation-cell">${outcomeChip(item)}<small>${escapeHtml(item.navigation_type || 'DOCUMENT_NAVIGATION')}</small></td><td><strong class="http-status">${escapeHtml(item.http_status_display ?? item.status ?? 'N/A')}</strong></td><td><span class="time-value ${item.slow ? 'slow' : ''}">${escapeHtml(item.load_ms ?? '—')} ms</span></td><td>${dimension(item.api_status)}</td><td>${dimension(item.resource_status)}</td><td>${dimension(item.console_status)}</td><td>${dimension(item.authentication_status)}</td><td>${dimension(item.tls_status)}</td><td><strong>${escapeHtml(item.warning_findings || 0)}</strong></td><td><button type="button" class="secondary route-inspect" aria-expanded="false" aria-controls="route-inspector" aria-label="Inspect ${escapeHtml(item.route_name || item.display_path || 'route')}">Inspect</button></td><td class="route-hierarchy-cell">${escapeHtml(hierarchy || 'Not recorded')}${item.parent_route_name ? `<small>Parent: ${escapeHtml(item.parent_route_name)}</small>` : ''}<small>${escapeHtml(item.spa_route || item.route_id || '')}</small></td><td class="route-discovery-cell">${escapeHtml(routeDiscoverySources(item))}</td><td class="route-state-cell">${stateChip(item.route_state)}</td></tr>`;
   }).join('') || `<tr><td colspan="${tableColumns.route.length}" class="empty-table">No routes match this filter.</td></tr>`;
   byId('result-list').querySelectorAll('.route-row').forEach((row, index) => {
     const item = rows[index];
-    if (accessOutcomes.has(item.classification)) {
+    if (accessOutcomes.has(item.classification) && !item.page_outcome) {
       const explanation = document.createElement('small');
       explanation.className = 'warning-summary coverage-limitation';
       explanation.textContent = item.coverage_detail || 'Application coverage is limited by an access restriction or challenge; its cause was not established.';
@@ -807,10 +915,12 @@ function renderRows() {
     summary.textContent = [...new Set(warnings.map((warning) => String(warning.code || 'WARNING').toLowerCase().replaceAll('_', ' ')))].join(', ');
     summary.title = warningDescription;
     cell.append(summary);
-    if (item.classification === 'PASS_WITH_WARNINGS') {
+    if (item.page_outcome === 'WARNING' || (!item.page_outcome && item.classification === 'PASS_WITH_WARNINGS')) {
       const badge = row.querySelector('.outcome-badge');
       badge.tabIndex = 0; badge.setAttribute('role', 'button');
-      badge.textContent = `PASS WITH WARNINGS (${warnings.length})`;
+      // Site-wide security header advice is listed in the details, not counted as a page problem.
+      const pageWarnings = item.page_outcome ? warnings.filter((warning) => warning.code !== 'SECURITY_RECOMMENDATION') : warnings;
+      badge.textContent = item.page_outcome ? `Warnings (${pageWarnings.length || warnings.length})` : `PASS WITH WARNINGS (${warnings.length})`;
       badge.title = warningDescription;
       badge.addEventListener('click', () => showRouteWarnings(item));
       badge.addEventListener('keydown', (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); showRouteWarnings(item); } });
@@ -983,7 +1093,7 @@ function renderApiInventory() {
   let visible = inventory.filter((item) => {
     const outcome = item.observation_outcome || (item.health === 'DEGRADED' ? 'WARNING' : item.health);
     const policies = apiDisplayPolicies(item);
-    const targetFailure = Number(item.status_4xx || 0) + Number(item.status_5xx || 0) + Number(item.network_failures || 0) + Number(item.response_body_failures || 0) > 0;
+    const targetFailure = (item.target_failure_count ?? (Number(item.status_4xx || 0) + Number(item.status_5xx || 0) + Number(item.network_failures || 0) + Number(item.response_body_failures || 0))) > 0;
     return (!search || `${item.host} ${item.endpoint}`.toLowerCase().includes(search))
       && (method === 'all' || item.method === method)
       && (health === 'all' || outcome === health)
@@ -1102,8 +1212,10 @@ function renderFailedEndpoints() {
   // Reuse passive, sanitized aggregates. An unfinished transfer may still
   // contain a definitive HTTP failure; policy blocks alone are not failures.
   const positive = value => Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0;
-  const httpFailures = item => Object.entries(item.response_status_counts || {})
-    .reduce((total,[status,count]) => total + (Number(status) >= 400 && Number(status) < 600 ? positive(count) : 0), 0);
+  const failureStatuses = item => Object.entries(item.response_status_counts || {})
+    .map(([status,count]) => [status, positive(count) - positive(item.challenge_status_counts?.[status])])
+    .filter(([status,count]) => Number(status) >= 400 && Number(status) < 600 && count > 0);
+  const httpFailures = item => failureStatuses(item).reduce((total,[,count]) => total + count, 0);
   const routes = lastReport?.route_inventory || lastReport?.results || [];
   const routeNames = identities => (identities || []).map(identity => {
     const route = routes.find(item => [item.route_id,item.normalized_route_identity,item.canonical_route,item.url].includes(identity));
@@ -1111,7 +1223,8 @@ function renderFailedEndpoints() {
   }).join(', ') || 'Not recorded';
   const rows = [];
   for (const item of lastReport?.api_inventory || []) {
-    const http = Math.max(httpFailures(item), positive(item.status_4xx) + positive(item.status_5xx));
+    const http = item.challenged_calls ? httpFailures(item)
+      : Math.max(httpFailures(item), positive(item.status_4xx) + positive(item.status_5xx));
     const network = positive(item.network_failures), body = positive(item.response_body_failures);
     if (!http && !network && !body) continue;
     rows.push({item, kind:'API', method:item.method || 'Not recorded', endpoint:item.endpoint || '',
@@ -1130,7 +1243,7 @@ function renderFailedEndpoints() {
       categories:categories.length ? categories : ['RESOURCE_FAILURE']});
   }
   for (const row of rows) {
-    row.statuses = Object.entries(row.item.response_status_counts || {}).filter(([status]) => Number(status) >= 400 && Number(status) < 600)
+    row.statuses = failureStatuses(row.item)
       .map(([status,count]) => `${status} (${count})`).join(', ') || (row.categories.includes('HTTP_FAILURE') ? '4xx / 5xx (exact code not recorded)' : 'No HTTP error recorded');
     Object.assign(row, {route_names:routeNames(row.routes), classification:row.categories.join(', '),
       first_seen:row.item.first_seen || '', last_seen:row.item.last_seen || ''});
@@ -1219,7 +1332,10 @@ function scrollAndFocus(element) {
 }
 
 function activateSummary(action, value, button) {
-  document.querySelectorAll('.metric').forEach((card) => card.classList.remove('selected'));
+  if (action === 'start-page') { scrollAndFocus(byId('authentication-failure')); return; }
+  clearRouteDrilldown();
+  byId('result-search').value = '';
+  byId('navigation-filter').value = byId('result-filter').value = 'all';
   button.classList.add('selected');
   activeDrilldown = action;
   apiFailureOnly = action === 'api-failures';
@@ -1234,16 +1350,16 @@ function activateSummary(action, value, button) {
   if (['business-apis','apis','api-failures'].includes(action)) scrollAndFocus(byId('api-inventory'));
   else if (action === 'security') scrollAndFocus(byId('security-recommendations'));
   else if (action === 'resources') scrollAndFocus(byId('resource-inventory'));
-  else if (['discovered','validated','not-tested','out-of-scope'].includes(action)) scrollAndFocus(byId('route-results-panel'));
+  else if (!byId('page-results').hidden && (Number(value) > 0 || ['discovered','validated','not-tested','out-of-scope'].includes(action))) scrollAndFocus(byId('page-results'));
   else if (Number(value) === 0) showEvidence('No matching evidence', {message:`No ${action.replaceAll('-', ' ')} were observed during this scan.`});
 }
 
-function terminationMessage(coverage) {
-  const validated = Number(coverage.routes_validated || 0);
-  const discovered = Number(coverage.routes_discovered || validated);
-  const notTested = Number(coverage.routes_not_tested ?? coverage.routes_remaining ?? 0);
+function terminationMessage(coverage, tested) {
+  const validated = Number(tested?.validated ?? coverage.routes_validated ?? 0);
+  const discovered = Number(tested?.known_in_scope ?? coverage.routes_discovered ?? validated);
+  const notTested = tested ? Math.max(0, discovered - validated) : Number(coverage.routes_not_tested ?? coverage.routes_remaining ?? 0);
   const reasons = {MAX_ROUTES_REACHED:'Maximum route limit reached.',SCAN_TIMEOUT:'Total scan time budget was exhausted.',USER_CANCELLED:'The scan was cancelled.',MAX_DEPTH_REACHED:'Maximum discovery depth was reached.',DISCOVERY_EXHAUSTED:'All eligible discovered routes were processed.',AUTHENTICATION_INCOMPLETE:'Authentication did not reach an authorized application page.',AUTHENTICATION_BLOCKED:'The configured authentication policy blocked the flow before the application shell became ready.',AUTHENTICATION_REQUIRED:'An authorized application session is required.',AUTH_REQUIRED:'Authentication is required before application coverage can be evaluated.',SESSION_EXPIRED:'The authenticated session expired.',MFA_REQUIRED:'Interactive multi-factor authentication is required; provide a refreshed authorized session.',ACCESS_RESTRICTED:'The target restricted browser access; application coverage is limited.',CHALLENGE_REQUIRED:'An access challenge limited application coverage; its cause was not established.',NAVIGATION_BLOCKED:'Navigation was blocked by policy.'};
-  return `${reasons[coverage.termination_reason] || coverage.termination_reason || 'Scan finished.'} ${validated} of ${discovered} discovered routes were validated. ${notTested} routes were not tested.`;
+  return `${reasons[coverage.termination_reason] || coverage.termination_reason || 'Scan finished.'} ${validated} of ${discovered} discovered routes were validated. ${notTested} ${notTested === 1 ? 'route was' : 'routes were'} not tested.`;
 }
 
 function renderNavigationCoverage(report) {
@@ -1361,7 +1477,7 @@ function renderRouteStateOverview(report) {
   const funnel = [
     ['Discovered', Number(summary.routes_discovered || 0)], ['Visited', Number(summary.routes_visited ?? summary.routes_validated ?? 0)],
     ['Rendered', Number(summary.routes_rendered || 0)], ['Validated', Number(summary.routes_application_validated || 0)],
-    ['Healthy', Number(summary.healthy_routes || 0)],
+    ['Healthy', Number(summary.page_outcomes?.PASSED ?? summary.healthy_routes ?? 0)],
   ];
   const top = Math.max(1, ...funnel.map(([, count]) => count));
   const outcomes = Object.entries(states).filter(([state, count]) => count && state !== 'VALIDATED');
@@ -1371,7 +1487,11 @@ function renderRouteStateOverview(report) {
   // Inline style attributes are blocked by the strict CSP; size the bars here.
   section.querySelectorAll('.funnel-fill').forEach((bar) => { bar.style.width = `${bar.dataset.fill}%`; });
   section.querySelectorAll('[data-route-state]').forEach((button) => button.addEventListener('click', () => {
-    routeStateFilter = routeStateFilter === button.dataset.routeState ? '' : button.dataset.routeState;
+    const active = routeStateFilter === button.dataset.routeState;
+    clearRouteDrilldown();
+    byId('result-filter').value = byId('navigation-filter').value = 'all';
+    byId('result-search').value = '';
+    routeStateFilter = active ? '' : button.dataset.routeState;
     section.querySelectorAll('[data-route-state]').forEach((other) => other.classList.toggle('active', other.dataset.routeState === routeStateFilter));
     renderRows();
     byId('route-table-wrap').scrollIntoView({behavior:'smooth', block:'start'});
@@ -1487,11 +1607,15 @@ function failedAuthenticationReport(report) {
     unique_apis:0,business_apis:0,api_failures:0,resource_failures:0,slow_pages:0,read_only_blocks:0,
     duration_ms:report.summary?.duration_ms,total_scan_duration_ms:report.summary?.total_scan_duration_ms,
     route_coverage:'NOT_STARTED',post_summary:{},post_diagnostics:{}};
-  const failureReason = 'Authentication failed before application discovery and validation.';
-  return {...report, summary, pages:0, results:[],route_inventory:[],not_tested_routes:[],
+  const failureReason = FAILURE_TITLES[report.authentication_error?.category] || 'Authentication failed before application discovery and validation.';
+  const startFailure = Object.hasOwn(FAILURE_TITLES, report.authentication_error?.category);
+  if (report.start_page && PAGE_OUTCOMES[report.start_page.page_outcome]) {
+    summary.page_outcomes = Object.fromEntries(Object.keys(PAGE_OUTCOMES).map((code) => [code, Number(code === report.start_page.page_outcome)]));
+  }
+  return {...report, summary, pages:0, results:[],route_inventory:[],not_tested_routes:[],sitemap:undefined,
     skipped_routes:[],api_inventory:[],business_api_inventory:[],api_request_occurrences:[],
     resource_inventory:[],resource_details:[],resource_summary:{},network_observation:{},security_recommendations:[],
-    coverage_dimensions:{execution:{status:'FAILED',reason:failureReason},authentication:{status:'FAILED',reason:failureReason},
+    coverage_dimensions:{execution:{status:'FAILED',reason:failureReason},authentication:{status:startFailure ? 'NOT_TESTED' : 'FAILED',reason:failureReason},
       navigation:{status:'NOT_STARTED',reason:failureReason},api:{status:'NOT_STARTED',reason:failureReason}},
     navigation_coverage:{controls_discovered:0,safe_candidates:0,visited_views:0,validated_views:0,
       failed_views:0,skipped_unsafe_controls:0,unreachable_views:0,authentication_blocked_views:0,
@@ -1503,26 +1627,55 @@ function failedAuthenticationReport(report) {
       execution_status:'FAILED',termination_reason:report.authentication_error?.category || 'AUTHENTICATION_FAILED'}};
 }
 
+// A failed start gate also covers site, transport and configuration problems.
+// These categories do not establish that the application rejected a login.
 const FAILURE_TITLES = {
+  UNRESOLVED_REDIRECT:'The starting page returned an incomplete redirect',
+  AUTHENTICATION_REQUIRED:'Sign-in required to validate this page',
+  BROWSER_UNAVAILABLE:'Selected browser unavailable — page validation not started',
   CHALLENGE_REQUIRED:'Site challenged the automated browser — validation not started',
   ACCESS_RESTRICTED:'Site denied access — validation not started',
-  DNS_ERROR:'Site unreachable — validation not started', NETWORK_ERROR:'Site unreachable — validation not started',
-  TLS_ERROR:'TLS verification failed — validation not started', HTTP_ERROR:'Site returned an error — validation not started',
+  DNS_ERROR:'Hostname did not resolve — validation not started', NETWORK_ERROR:'Site unreachable — validation not started',
+  TLS_ERROR:'TLS verification failed — validation not started', HTTP_ERROR:'Site returned an error — discovery not started',
+  PAGE_RENDER_ERROR:'Starting page did not render — discovery not started',
+  NAVIGATION_ERROR:'Could not open the starting page — validation not started',
+  TIMEOUT:'Starting page timed out — validation not started',
   APPLICATION_NOT_READY:'Application did not become ready — validation not started',
   AUTHENTICATION_CONFIGURATION_ERROR:'Scan configuration error — validation not started',
 };
 
 function renderAuthenticationFailure(report) {
-  const failed = report.scan_status === 'FAILED' && report.authentication_status === 'FAILED';
+  const failed = Boolean(report.start_page && report.authentication_error)
+    || report.scan_status === 'FAILED' && report.authentication_status === 'FAILED';
   byId('authentication-failure').hidden = !failed;
+  const start = byId('start-page-status');
+  start.replaceChildren();
+  start.hidden = true;
   if (!failed) { byId('authentication-failure-details').replaceChildren(); return; }
   const error = report.authentication_error || {};
+  // Without sign-in, a start-page timeout means the site did not answer in
+  // time; no identity provider is involved. The reported category is unchanged.
+  const anonymousTimeout = error.category === 'AUTHENTICATION_TIMEOUT'
+    && report.scan_configuration?.authentication_mode === 'none';
+  const shownCategory = anonymousTimeout ? 'TIMEOUT' : error.category;
   // Name what actually stopped the scan; a public site's bot challenge or an
   // unreachable host is not an authentication failure.
-  byId('authentication-failure-title').textContent = FAILURE_TITLES[error.category] || 'Authentication failed — application validation not started';
+  byId('authentication-failure-title').textContent = FAILURE_TITLES[shownCategory] || 'Authentication failed — application validation not started';
   const code = value => typeof value === 'string' && /^[A-Z][A-Z0-9_]{0,79}$/.test(value) ? value : 'NOT_RECORDED';
-  const evidence = {scan_status:'FAILED',authentication_status:'FAILED',category:code(error.category),
+  const evidence = {scan_status:code(report.scan_status),authentication_status:code(report.authentication_status),category:code(error.category),
     stage:code(error.stage),route_coverage:'NOT_STARTED',discovered_routes:0,validated_routes:0,tested_routes:0};
+  if (Object.hasOwn(FAILURE_TITLES, error.category)) delete evidence.authentication_status;
+  const page = report.start_page;
+  if (page && PAGE_OUTCOMES[page.page_outcome]) {
+    const parts = [PAGE_OUTCOMES[page.page_outcome].label];
+    if (Number.isInteger(page.status)) parts.push(`Observed HTTP ${page.status}`);
+    try {
+      const url = new URL(page.requested_url);
+      if (['http:', 'https:'].includes(url.protocol)) parts.push(url.origin + url.pathname);
+    } catch (_) { /* No usable starting URL. */ }
+    start.textContent = parts.join(' · ');
+    start.hidden = false;
+  }
   if (Number.isInteger(error.http_status) && error.http_status >= 100 && error.http_status <= 599) evidence.http_status = error.http_status;
   if (typeof error.method === 'string' && /^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)$/.test(error.method)) evidence.method = error.method;
   if (typeof error.endpoint === 'string') {
@@ -1534,6 +1687,19 @@ function renderAuthenticationFailure(report) {
   if (error.policy_decision) evidence.policy_decision = code(error.policy_decision);
   if (Number.isFinite(error.duration_ms) && error.duration_ms >= 0) evidence.duration_ms = error.duration_ms;
   const guidance = {
+    UNRESOLVED_REDIRECT:'Check that the redirect has an approved, usable destination.',
+    BROWSER_UNAVAILABLE:'Ask the operator to install the selected Playwright engine or select an installed browser.',
+    CHALLENGE_REQUIRED:'A browser challenge prevented page checks. Ask the site owner to allow this validator or provide an approved test site.',
+    ACCESS_RESTRICTED:error.http_status === 429
+      ? 'The site limited requests. Wait for the site’s retry window before scanning again.'
+      : 'The site denied access to this browser. Confirm the URL and ask the site owner whether this environment can run automated checks.',
+    HTTP_ERROR:'Check the starting URL and the server response before retrying. The validator could not discover links on this page.',
+    PAGE_RENDER_ERROR:'The starting page was blank or showed an application error. Check that its scripts, APIs and other required resources load from the validator’s network.',
+    NAVIGATION_ERROR:'Check the starting URL and the redirect chain from the validator’s network.',
+    TIMEOUT:'Check the site’s response time and the navigation and readiness timeouts.',
+    NETWORK_ERROR:'Check that the validator can reach this address from its network.',
+    DNS_ERROR:'Check that the hostname resolves from the validator’s network.',
+    TLS_ERROR:'Check the site certificate and the validator’s trusted certificate authorities.',
     AUTHENTICATION_BLOCKED:'Review the reported policy decision and exact operator-approved authentication destinations. Do not disable read-only, TLS or network security controls.',
     AUTHENTICATION_FAILED:'Complete an authorized login and verify that the application accepts the resulting session.',
     AUTHENTICATION_REQUIRED:'Provide an authorized session or complete the approved authentication workflow before scanning protected routes.',
@@ -1543,27 +1709,222 @@ function renderAuthenticationFailure(report) {
     AUTHENTICATION_CONFIGURATION_ERROR:'Review the selected session profile and operator-approved authentication policy.',
     APPLICATION_NOT_READY:'Check application-shell readiness criteria and its timeout. An HTTP 200 login or bootstrap page does not prove readiness.',
   };
-  byId('authentication-failure-guidance').textContent = guidance[error.category] || 'Review the sanitized authentication diagnostics and authorized session configuration before starting another scan.';
+  byId('authentication-failure-guidance').textContent = guidance[shownCategory] || 'Review the sanitized authentication diagnostics and authorized session configuration before starting another scan.';
   byId('authentication-failure-details').innerHTML = `<dl>${Object.entries(evidence).map(([key,value]) =>
     `<dt>${escapeHtml(key.replaceAll('_',' '))}</dt><dd>${escapeHtml(value)}</dd>`).join('')}</dl>`;
 }
+
+// Only retain opaque job IDs in this tab. The server verifies ownership,
+// identical scan scope and completed reports before returning any summaries.
+let comparisonIds = [], comparisonVersion = 0;
+const comparisonNotes = {
+  ACCESS_RESTRICTION: 'Access was restricted. Compare permissions before drawing a browser conclusion.',
+  HEALTH_ENDPOINT_FAILURE: 'The independent health endpoint failed. Review it separately from rendering.',
+  INSUFFICIENT_EVIDENCE: 'Two distinct tested browsers and complete evidence are required.',
+  MULTI_VIEW_SUMMARY: 'Several views were in scope. Compare per-view evidence before attributing a difference.',
+  RESPONSE_VARIATION: 'The server responses differed. Review routing, session state and timing.',
+  SHARED_FAILURE: 'Browsers observed the same failing check or HTTP error. Review application evidence.',
+  FAILURES_REQUIRE_REVIEW: 'One or more checks failed. The cause cannot be attributed to a browser.',
+  POSSIBLE_COMPATIBILITY: 'A DOM assertion differed across browsers. Repeat with stable content to check compatibility.',
+  NO_FAILURE_OBSERVED: 'No failure observed for the tested page. Review warnings and coverage.'
+};
+function showComparisonControls(report) {
+  const add = byId('comparison-add');
+  byId('browser-comparison').hidden = !report.checks?.browser?.identity || !report.scan_id;
+  add.disabled = comparisonIds.includes(report.scan_id) || comparisonIds.length >= 8;
+  byId('comparison-clear').hidden = !comparisonIds.length;
+  if (comparisonIds.length && !add.disabled) {
+    byId('comparison-message').textContent = comparisonIds.length + ' earlier runs selected. Add this run to compare.';
+  }
+}
+byId('comparison-clear').addEventListener('click', () => {
+  comparisonVersion++;
+  comparisonIds = [];
+  byId('comparison-data').replaceChildren();
+  byId('comparison-message').textContent = '';
+  if (lastReport) showComparisonControls(lastReport);
+});
+byId('comparison-add').addEventListener('click', async () => {
+  if (!lastReport?.scan_id || comparisonIds.includes(lastReport.scan_id) || comparisonIds.length >= 8) return;
+  const selection = [...comparisonIds, lastReport.scan_id];
+  const version = ++comparisonVersion;
+  const message = byId('comparison-message');
+  byId('comparison-add').disabled = true;
+  if (selection.length === 1) {
+    comparisonIds = selection;
+    byId('comparison-clear').hidden = false;
+    message.textContent = 'One run selected. Choose another browser, keep the same settings and start a new scan.';
+    return;
+  }
+  try {
+    const data = await requestJson('/api/browser-comparisons', {method:'POST',
+      headers:{'content-type':'application/json'}, body:JSON.stringify({scan_ids:selection})}, 'Comparison');
+    if (version !== comparisonVersion) return;
+    const table = document.createElement('table');
+    const head = table.createTHead().insertRow();
+    for (const name of ['Browser', 'Engine', 'Outcome', 'HTTP', 'Validated', 'Blocked', 'Failed assertions', 'First view']) {
+      const th = document.createElement('th');
+      th.scope = 'col';
+      th.textContent = name;
+      head.append(th);
+    }
+    const body = table.createTBody();
+    for (const run of data.runs) {
+      const row = body.insertRow();
+      const label = [run.browser || run.requested, run.version, run.fallback ? 'from ' + run.requested : ''].filter(Boolean).join(' ');
+      for (const value of [label, run.engine, run.result, run.http, run.known ? run.validated + '/' + run.known : null,
+        run.blocked, run.failed_assertions.join(', ') || '—', run.first_view_ms == null ? null : run.first_view_ms + ' ms']) {
+        const cell = row.insertCell();
+        cell.dataset.label = head.cells[cell.cellIndex].textContent;
+        cell.textContent = value ?? '—';
+      }
+    }
+    comparisonIds = selection;
+    byId('comparison-data').replaceChildren(table);
+    message.textContent = selection.length + ' runs · ' + data.distinct_tested_browsers + ' distinct tested browsers · ' +
+      comparisonNotes[data.finding];
+  } catch (error) {
+    if (version !== comparisonVersion) return;
+    byId('comparison-add').disabled = false;
+    message.textContent = error.message;
+  }
+});
+window.addEventListener('pagehide', () => byId('comparison-clear').click());
+
+function renderHealthChecks(report) {
+  const assertions = byId('assertion-results');
+  assertions.hidden = !report.assertion_results?.length;
+  assertions.replaceChildren();
+  if (!assertions.hidden) {
+    const counts = report.assertion_summary;
+    const heading = document.createElement('h3');
+    heading.textContent = 'Endpoint assertions · ' + counts.PASS + ' passed · ' + counts.FAIL + ' failed · ' + counts.NOT_TESTED + ' untested';
+    const list = document.createElement('ul');
+    list.className = 'endpoint-results';
+    for (const item of report.assertion_results) {
+      const row = document.createElement('li');
+      row.textContent = [item.id, item.kind, item.method, item.endpoint, item.outcome, item.reason, item.status,
+        item.response_ms == null ? '' : item.response_ms + ' ms'].filter(Boolean).join(' · ');
+      list.append(row);
+    }
+    assertions.append(heading, list);
+  }
+  const root = byId('health-checks'), metrics = report.health_metrics, checks = report.checks;
+  root.replaceChildren();
+  root.hidden = !metrics || !checks;
+  if (root.hidden) return;
+  const coverage = metrics.validation_coverage;
+  const labels = [
+    ['Connectivity', metrics.connectivity.status, metrics.connectivity.passed + ' of ' + metrics.connectivity.applicable + ' checks passed'],
+    ['Application health', metrics.application_health.status, 'Tested evidence only'],
+    ['Content access', metrics.content_accessibility.status, metrics.content_accessibility.blocked + ' blocked · ' + metrics.content_accessibility.unverified + ' unverified'],
+    ['Validation coverage', coverage.percent == null ? 'Unknown' : coverage.percent + '%', coverage.validated + ' of ' + coverage.known_in_scope + ' known pages and views']
+  ];
+  const names = {dns:'DNS', tcp:'TCP', tls:'TLS', http:'Anonymous HTTP', browser:'Browser', health_endpoint:'Health endpoint', service_status:'Official service status'};
+  const rows = Object.entries(names).map(([key, name]) => {
+    const check = checks[key] || {};
+    const history = check.history?.map(item => item.status).join(' → ');
+    const identity = check.identity;
+    const detail = [identity?.actual || check.engine, identity?.rendering_engine, identity?.version,
+      identity?.fallback ? 'fallback from ' + identity.requested : '',
+      history || check.status, check.classification, check.redirect_stop, check.version,
+      check.reason, check.source, check.indicator === 'none' ? 'No incident reported' : check.indicator,
+      check.attempts ? check.elapsed_ms + ' ms' : ''].filter(Boolean).join(' · ');
+    return '<li><b>' + name + '</b><span>' + escapeHtml(check.outcome || 'NOT_TESTED') + '</span><small>' + escapeHtml(detail.replaceAll('_',' ')) + '</small></li>';
+  }).join('');
+  root.innerHTML = '<div class="health-metrics">' + labels.map(([name, value, note]) =>
+    '<div><span>' + name + '</span><strong>' + escapeHtml(value) + '</strong><small>' + escapeHtml(note) + '</small></div>'
+  ).join('') + '</div><details ' + (report.start_page ? 'open' : '') + '><summary>Check evidence</summary><ul>' + rows +
+    '</ul><p>HTTP passes when the server replies. Only browser validation counts toward page coverage. Total site coverage remains unknown.</p></details>';
+  if (report.accessibility_summary) {
+    const counts = report.accessibility_summary;
+    const note = document.createElement('p');
+    note.textContent = counts.views ? 'Accessibility review · ' + counts.findings + ' potential issues in ' +
+      counts.views + ' views · ' + counts.truncated_views + ' sampled at the element limit. See the per-view counts in the report.' :
+      'Accessibility review · no measured views';
+    root.append(note);
+  }
+}
+
+// No journey file is sent to the server. Show only bounded fixed labels and
+// measured numbers from a local report, never arbitrary strings or HTML.
+(() => {
+  const picker = byId('journey-browser'), file = byId('journey-file');
+  const summary = byId('journey-summary'), clear = byId('journey-clear');
+  const browsers = ['auto', 'chrome', 'edge', 'msedge', 'brave', 'opera', 'vivaldi', 'chromium', 'firefox', 'webkit'];
+  const actions = ['open', 'goto', 'login', 'click', 'fill', 'scroll', 'wait_for', 'links'];
+  let version = 0;
+  const command = () => {
+    byId('journey-command').textContent = 'python -m app.journeys journey.json --browser ' + picker.value +
+      (byId('journey-headless').checked ? ' --headless' : '') + ' --output result.json';
+  };
+  command();
+  picker.addEventListener('change', command);
+  byId('journey-headless').addEventListener('change', command);
+  function reset() {
+    version++;
+    file.value = '';
+    clear.hidden = true;
+    summary.replaceChildren();
+  }
+  clear.addEventListener('click', reset);
+  window.addEventListener('pagehide', reset);
+  file.addEventListener('change', async () => {
+    const input = file.files[0];
+    reset();
+    if (!input) return;
+    const current = version;
+    clear.hidden = false;
+    try {
+      if (input.size > 1048576) throw new Error();
+      const report = JSON.parse(await input.text());
+      if (current !== version) return;
+      if (report.mode !== 'REAL_USER_BROWSER' || typeof report.headed !== 'boolean' || !browsers.includes(report.browser)
+        || !Array.isArray(report.steps) || !report.steps.length || report.steps.length > 51
+        || !Array.isArray(report.assertions) || report.assertions.length > 50
+        || !['PASS', 'WARNING', 'FAIL', 'INCONCLUSIVE', 'RESTRICTED'].includes(report.outcome)) throw new Error();
+      const list = document.createElement('ol');
+      for (const step of report.steps) {
+        if (!actions.includes(step.action) || !['PASS', 'FAIL', 'RESTRICTED', 'NOT_TESTED'].includes(step.outcome)
+          || (step.outcome === 'PASS' && (step.rendered !== true || !Number.isInteger(step.status)
+             || step.status < 200 || step.status >= 300 || step.classification !== 'SUCCESS'))) throw new Error();
+        const item = document.createElement('li');
+        item.textContent = [step.action, step.outcome, Number.isInteger(step.status) ? 'HTTP ' + step.status : '',
+          Number.isInteger(step.elapsed_ms) ? step.elapsed_ms + ' ms' : ''].filter(Boolean).join(' · ');
+        list.append(item);
+      }
+      const passes = report.assertions.filter(r => r.outcome === 'PASS').length;
+      if (report.outcome === 'PASS' && (passes !== report.assertions.length || report.steps.some(
+        s => s.outcome !== 'PASS' && s.reason !== 'AWAITING_USER_LOGIN'))) throw new Error();
+      summary.textContent = 'Local report · ' + report.browser + ' · ' + report.outcome + ' · ' +
+        passes + ' of ' + report.assertions.length + ' assertions passed';
+      summary.append(list);
+    } catch {
+      if (current === version) summary.textContent = 'Choose a valid local journey report up to 1 MiB.';
+    }
+  });
+})();
 
 function renderReport(report, context = null) {
   if (context && (!isCurrentScan(context.generation, context.scanId)
       || (report.scan_id || report.run_id) !== context.scanId)) return false;
   report = failedAuthenticationReport(report);
+  renderHealthChecks(report);
   lastReport = report;
+  showComparisonControls(report);
   results.dataset.scanId = report.scan_id || report.run_id || '';
   Object.values(tablePagination).forEach((state) => { state.page = 0; state.key = ''; });
   try { byId('result-title').textContent = new URL(report.target).hostname; }
   catch (_) { byId('result-title').textContent = 'Portal health'; }
   const scanDuration = report.summary.total_scan_duration_ms ?? report.scan_timing?.total_scan_ms ?? report.summary.duration_ms;
   const duration = scanDuration > 1000 ? `${(scanDuration / 1000).toFixed(1)}s` : `${scanDuration}ms`;
-  const notTested = report.summary.routes_not_tested ?? report.summary.not_tested ?? 0;
+  const tested = report.health_metrics?.validation_coverage;
+  const validated = tested?.validated ?? report.summary.routes_validated ?? 0;
+  const notTested = tested ? tested.unverified : report.summary.routes_not_tested ?? report.summary.not_tested ?? 0;
   const authIssues = Array.isArray(report.results) ? report.results.filter((item) => authOutcomes.has(item.classification)).length : report.summary.auth_issues || 0;
   const accessIssues = report.summary.access_issues ?? (report.results || []).filter((item) => accessOutcomes.has(item.classification)).length;
   const summaryMetrics = [
-    ['Discovered routes', report.summary.routes_discovered, '', 'discovered'], ['Validated routes', report.summary.routes_validated, '', 'validated'], ['Healthy', report.summary.healthy_routes, 'good', 'healthy'], ['Passed with warnings', report.summary.routes_with_warnings, report.summary.routes_with_warnings ? 'warn' : '', 'warnings'], ['Failed', report.summary.failed_pages, report.summary.failed_pages ? 'bad' : 'good', 'failed'], ['Auth issues', authIssues, authIssues ? 'auth' : '', 'auth'], ['Access / challenges', accessIssues, accessIssues ? 'warn' : '', 'access'], ['Not tested', notTested, notTested ? 'warn' : 'good', 'not-tested'], ['Unique APIs observed', report.summary.unique_apis || 0, '', 'apis'], ['API failures', report.summary.api_failures, report.summary.api_failures ? 'bad' : 'good', 'api-failures'], ['Resources observed', report.summary.unique_resources || 0, '', 'resources'], ['Resource failures', report.summary.resource_failures, report.summary.resource_failures ? 'warn' : 'good', 'resource-failures'], ['Console issues', report.summary.console_failures || 0, report.summary.console_failures ? 'warn' : 'good', 'console'], ['Slow routes', report.summary.slow_pages, report.summary.slow_pages ? 'warn' : 'good', 'slow'], ['Read-only blocks', report.summary.read_only_blocks, report.summary.read_only_blocks ? 'warn' : 'good', 'read-only'], ['Security recommendations', report.summary.security_recommendations || 0, report.summary.security_recommendations ? 'warn' : 'good', 'security'], ['Scan duration', duration, '', 'validated'],
+    ['Discovered routes', report.summary.routes_discovered, '', 'discovered'], ['Validated routes', validated, '', 'validated'], ['Healthy', report.summary.healthy_routes, 'good', 'healthy'], ['Passed with warnings', report.summary.routes_with_warnings, report.summary.routes_with_warnings ? 'warn' : '', 'warnings'], ['Failed', report.summary.failed_pages, report.summary.failed_pages ? 'bad' : 'good', 'failed'], ['Auth issues', authIssues, authIssues ? 'auth' : '', 'auth'], ['Access / challenges', accessIssues, accessIssues ? 'warn' : '', 'access'], ['Not tested', notTested, notTested ? 'warn' : 'good', 'not-tested'], ['Unique APIs observed', report.summary.unique_apis || 0, '', 'apis'], ['API failures', report.summary.api_failures, report.summary.api_failures ? 'bad' : 'good', 'api-failures'], ['Resources observed', report.summary.unique_resources || 0, '', 'resources'], ['Resource failures', report.summary.resource_failures, report.summary.resource_failures ? 'warn' : 'good', 'resource-failures'], ['Console issues', report.summary.console_failures || 0, report.summary.console_failures ? 'warn' : 'good', 'console'], ['Slow routes', report.summary.slow_pages, report.summary.slow_pages ? 'warn' : 'good', 'slow'], ['Read-only blocks', report.summary.read_only_blocks, report.summary.read_only_blocks ? 'warn' : 'good', 'read-only'], ['Security recommendations', report.summary.security_recommendations || 0, report.summary.security_recommendations ? 'warn' : 'good', 'security'], ['Scan duration', duration, '', 'validated'],
   ];
   summaryMetrics.splice(8, 0, ['Business APIs', report.summary.business_apis ?? (report.business_api_inventory || []).length, '', 'business-apis']);
   if (report.summary.external_destinations_discovered) summaryMetrics.splice(8, 0, ['Out of scope', report.summary.external_destinations_discovered, '', 'out-of-scope']);
@@ -1573,31 +1934,53 @@ function renderReport(report, context = null) {
   }
   const interruption = report.session_interruption, recoveries = Number(report.session?.recoveries || 0);
   if (interruption && report.summary.termination_reason === 'SESSION_EXPIRED') {
-    notify(`The session expired after ${report.summary.routes_validated} validated routes and could not be recovered. Validated routes are kept; the remaining routes were not tested. Refresh the SSO session profile and approve the identity provider host, then scan again.`, true);
+    notify(`The session expired after ${validated} validated routes and could not be recovered. Validated routes are kept; the remaining routes were not tested. Refresh the SSO session profile and approve the identity provider host, then scan again.`, true);
   } else if ((report.mid_scan_authentication_blocks || []).length) {
     const hosts = [...new Set(report.mid_scan_authentication_blocks.map((item) => item.destination_host).filter(Boolean))];
     notify(`Session renewal requests were blocked during the scan${hosts.length ? ` (identity host: ${hosts.join(', ')})` : ''}. Add the identity provider host to Authentication hosts so the application can renew its session.`, true);
   } else if (recoveries) {
     notify(`The session expired during the scan and was recovered ${recoveries} time${recoveries === 1 ? '' : 's'}; affected routes were validated again.`);
   }
-  if (report.scan_status === 'FAILED' && report.authentication_status === 'FAILED') summaryMetrics.unshift(
-    ['Scan status','FAILED','bad','auth'],['Authentication status','FAILED','bad','auth'],['Tested routes',0,'','validated']);
-  byId('summary').innerHTML = summaryMetrics.map(([label, value, kind, action]) => `<button type="button" class="metric ${kind}" data-summary-action="${action}" aria-label="Show ${escapeHtml(label)} evidence"><strong>${escapeHtml(value)}</strong><span>${escapeHtml(label)}</span></button>`).join('');
+  // Older totals include warnings among the passes. Modern reports use
+  // mutually exclusive page filters above the table.
+  let visibleMetrics = report.summary.page_outcomes
+    ? summaryMetrics.filter(([, , , action]) => !['healthy','warnings','failed','out-of-scope'].includes(action))
+    : summaryMetrics;
+  if (report.start_page || report.scan_status === 'FAILED' && report.authentication_status === 'FAILED') {
+    // No application checks ran. Zero API/route errors would be misleading.
+    visibleMetrics = [['Scan status',report.scan_status,report.scan_status === 'PARTIAL' ? 'warn' : 'bad','start-page']];
+    if (!Object.hasOwn(FAILURE_TITLES, report.authentication_error?.category)) {
+      visibleMetrics.push(['Authentication status','FAILED','bad','start-page']);
+    }
+    visibleMetrics.push(['Tested routes',tested?.validated ?? 0,'','start-page'],['Scan duration',duration,'','start-page']);
+  }
+  byId('summary').innerHTML = visibleMetrics.map(([label, value, kind, action]) => `<button type="button" class="metric ${kind}" data-summary-action="${action}" aria-label="Show ${escapeHtml(label)} evidence"><strong>${escapeHtml(value)}</strong><span>${escapeHtml(label)}</span></button>`).join('');
   byId('summary').querySelectorAll('[data-summary-action]').forEach((button) => button.addEventListener('click', () => activateSummary(button.dataset.summaryAction, button.querySelector('strong').textContent, button)));
-  byId('summary').querySelector('[data-summary-action="access"]').title = 'Access restrictions and challenges limit application coverage. They do not establish that credentials are required or that the application failed.';
+  byId('summary').querySelector('[data-summary-action="access"]')?.setAttribute('title','Access restrictions and challenges limit application coverage. They do not establish that credentials are required or that the application failed.');
   const coverage = report.coverage || {};
   const coverageStatus = coverage.coverage_grade || coverage.coverage_status || coverage.scan_completeness || 'UNKNOWN';
+  byId('coverage').dataset.limited = String(!['COMPLETE','FULL','COMPLETED'].includes(coverageStatus));
   const executionStatus = coverage.execution_status || 'FINISHED';
   const accessExplanation = accessIssues ? ` Access restrictions/challenges limited application coverage for ${accessIssues} route${accessIssues === 1 ? '' : 's'}. These responses do not establish an authentication requirement or application failure.` : '';
   const limitations = [...new Set([...(coverage.coverage_reasons || []),...(report.summary.coverage_reasons || [])].map((reason) => typeof reason === 'string' ? reason : reason.message || reason.code).filter(Boolean))];
   const metrics = report.summary.discovery_metrics;
   const navigationCounts = metrics ? ` Discovery: ${metrics.raw_discoveries} observations, ${metrics.unique_navigation_targets} unique targets (${metrics.duplicate_discoveries} duplicates merged); ${metrics.attempted_activations} attempted, ${metrics.successful_activations} succeeded, ${metrics.failed_activations} failed, ${metrics.no_observable_change} without visible change, ${metrics.skipped_activations} skipped.`
     : coverage.navigation_controls_discovered != null ? ` Navigation controls: ${coverage.navigation_controls_discovered} discovered, ${coverage.navigation_controls_activated || 0} activated, ${coverage.navigation_controls_unresolved || 0} unresolved.` : '';
-  const scopeExplanation = ' Coverage describes safely reachable routes observed within the configured limits; total application coverage remains unknown.';
-  byId('coverage').innerHTML = `<strong>Coverage: ${escapeHtml(coverageStatus)}</strong><span>Execution: ${escapeHtml(executionStatus)}. ${escapeHtml(terminationMessage(coverage))}${escapeHtml(accessExplanation)}${escapeHtml(navigationCounts)}${escapeHtml(scopeExplanation)}</span>${limitations.length ? `<span class="coverage-reasons">Limitations: ${escapeHtml(limitations.join('; '))}</span>` : ''}`;
-  byId('scan-diagnostics-content').innerHTML = `${detailSection('Effective scan configuration', report.scan_configuration || report.scan_config || {})}${detailSection('Scan timing breakdown', report.scan_timing || report.scan_timings || {})}`;
+  const scopeExplanation = ' The scan covers reachable pages within the configured limits. Across the site, total application coverage remains unknown.';
+  byId('coverage').innerHTML = coverageStatus === 'NOT_STARTED' && report.start_page
+    ? (tested?.validated ? '<strong>Discovery: NOT_STARTED</strong><span>The starting document was checked. Application discovery could not begin.</span>' : '<strong>Coverage: NOT_STARTED</strong><span>No application pages or browser APIs were validated. Independent checks are reported separately when available.</span>')
+    : `<strong>Coverage: ${escapeHtml(coverageStatus)}</strong><span>Execution: ${escapeHtml(executionStatus)}. ${escapeHtml(terminationMessage(coverage, tested))}${escapeHtml(accessExplanation)}${escapeHtml(navigationCounts)}${escapeHtml(scopeExplanation)}</span>${limitations.length ? `<span class="coverage-reasons">Limitations: ${escapeHtml(limitations.join('; '))}</span>` : ''}`;
+  if (report.sitemap?.status && report.sitemap.status !== 'DISABLED') {
+    const sitemap = document.createElement('span');
+    sitemap.id = 'sitemap-status';
+    const urls = report.sitemap.urls_discovered ?? 0;
+    sitemap.textContent = `Sitemap ${report.sitemap.status.toLowerCase().replaceAll('_',' ')} · ${urls} URL${urls === 1 ? '' : 's'} discovered`;
+    byId('coverage').append(sitemap);
+  }
+  byId('scan-diagnostics-content').innerHTML = `${detailSection('Effective scan configuration', report.scan_configuration || report.scan_config || {})}${detailSection('Scan timing breakdown', report.scan_timing || report.scan_timings || {})}${detailSection('Sitemap discovery', report.sitemap)}`;
   byId('raw-report').textContent = JSON.stringify(report, null, 2);
   activeDrilldown = 'all';
+  routeStateFilter = '';
   apiFailureOnly = false;
   byId('api-failed-only').checked = false;
   // A filter left over from a previous scan must not silently hide new POST
@@ -1607,6 +1990,7 @@ function renderReport(report, context = null) {
   ['resource-failed-only','resource-large-only'].forEach((id) => { byId(id).checked = false; });
   updateApiMethodFilter(report.api_inventory || []);
   updateApiRouteFilter(report.api_inventory || []);
+  renderPageOutcomes(report);
   renderRows();
   renderApiInventory();
   renderResourceSummary();
@@ -1635,7 +2019,7 @@ function startProgress(generation = scanGeneration) {
 }
 
 function updateProgress(status) {
-  byId('progress-state').textContent = `${status.state} · ${status.validated} validated · ${status.discovered} discovered · ${status.healthy} healthy · ${status.failed} failed`;
+  byId('progress-state').textContent = `${status.state} · ${status.validated} validated · ${status.discovered} discovered · ${status.healthy} healthy · ${status.warnings ?? 0} warnings · ${status.failed} failed`;
   byId('progress-route').textContent = status.current_route ? `Current: ${status.current_route}` : '';
 }
 
@@ -1792,7 +2176,8 @@ byId('resource-large-only').addEventListener('change', renderResourceDetails);
 
 authMode.addEventListener('change', renderAuthFields);
 byId('result-search').addEventListener('input', renderRows);
-byId('result-filter').addEventListener('change', renderRows);
+byId('result-filter').addEventListener('change', () => { clearRouteDrilldown(); renderRows(); });
+byId('links').addEventListener('change', () => { byId('page-discovery').disabled = !byId('links').checked; });
 byId('navigation-filter').addEventListener('change', renderRows);
 ['api-search','api-method-filter','api-status-filter','api-policy-filter','api-route-filter','api-role-filter','api-lifecycle-filter','api-response-filter','api-failure-type-filter','api-failed-only'].forEach((id) => byId(id)?.addEventListener(id === 'api-search' ? 'input' : 'change', () => { if (id === 'api-failed-only') apiFailureOnly = false; renderApiInventory(); }));
 byId('evidence-close').addEventListener('click', () => { byId('evidence-panel').hidden = true; });
@@ -1844,7 +2229,29 @@ form.addEventListener('submit', async (event) => {
   if (!form.reportValidity()) return;
   let payload;
   try {
-    payload = {target:byId('target').value.trim(),max_pages:Number(byId('pages').value),max_depth:Number(byId('depth').value),max_redirects:Number(byId('redirects').value),timeout_ms:Number(byId('timeout').value),total_timeout_ms:Number(byId('total-timeout').value),check_links:byId('links').checked,check_console:byId('console').checked,check_resources:byId('resources').checked,check_performance:byId('performance').checked,check_security_headers:byId('headers').checked,allow_subdomains:byId('subdomains').checked,allow_private_networks:byId('private-network').checked,portal_hosts:splitList(byId('portal-hosts').value),resource_hosts:splitList(byId('resource-hosts').value),credential_hosts:splitList(byId('credential-hosts').value),query_parameter_policy:byId('query-policy').value,allowed_query_parameters:splitList(byId('query-parameters').value),slow_page_threshold_ms:Number(byId('slow-threshold').value),render_settle_ms:Number(byId('render-settle').value),max_navigation_actions:Number(byId('navigation-actions').value),max_discovery_scrolls:Number(byId('discovery-scrolls').value),authentication:authenticationPayload(),allow_mutations:false};
+    payload = {target:byId('target').value.trim(),max_pages:Number(byId('pages').value),max_depth:Number(byId('depth').value),max_redirects:Number(byId('redirects').value),timeout_ms:Number(byId('timeout').value),total_timeout_ms:Number(byId('total-timeout').value),check_links:byId('links').checked,check_console:byId('console').checked,check_resources:byId('resources').checked,check_performance:byId('performance').checked,check_security_headers:byId('headers').checked,allow_subdomains:byId('subdomains').checked,allow_private_networks:byId('private-network').checked,allow_third_party_resources:byId('third-party-resources').checked,portal_hosts:splitList(byId('portal-hosts').value),resource_hosts:splitList(byId('resource-hosts').value),credential_hosts:splitList(byId('credential-hosts').value),query_parameter_policy:byId('query-policy').value,allowed_query_parameters:splitList(byId('query-parameters').value),slow_page_threshold_ms:Number(byId('slow-threshold').value),render_settle_ms:Number(byId('render-settle').value),max_navigation_actions:Number(byId('navigation-actions').value),max_discovery_scrolls:Number(byId('discovery-scrolls').value),authentication:authenticationPayload(),allow_mutations:false};
+    const chosen = byId('browser-engine').value;
+    if (['chromium', 'firefox', 'webkit'].includes(chosen)) payload.browser_engine = chosen;
+    else payload.browser_product = chosen;
+    payload.browser_fallback = byId('browser-fallback').checked;
+    payload.check_accessibility = byId('accessibility').checked;
+    payload.probe_timeout_ms = Number(byId('probe-timeout').value);
+    payload.probe_retries = Number(byId('probe-retries').value);
+    payload.min_request_interval_ms = Number(byId('probe-interval').value);
+    payload.check_service_status = byId('service-status').checked;
+    const assertionText = byId('assertions').value.trim();
+    if (assertionText) {
+      try { payload.assertions = JSON.parse(assertionText); }
+      catch { throw new Error('Endpoint assertions must be a valid JSON array.'); }
+      if (!Array.isArray(payload.assertions)) throw new Error('Supply an array of endpoint assertions.');
+    }
+    const profile = byId('monitoring-profile').value.trim();
+    if (profile) {
+      if (payload.authentication.mode !== 'none' || payload.credential_hosts.length) throw new Error('Use a monitoring profile on its own, without other credentials or credential hosts.');
+      payload.monitoring_profile = profile;
+    }
+    payload.include_sitemap = payload.check_links && byId('include-sitemap').checked;
+    payload.start_urls = payload.check_links ? byId('start-urls').value.split('\n').map((url) => url.trim()).filter(Boolean) : [];
     payload.network_settle_cap_ms = Number(byId('network-settle-cap').value);
     payload.shell_marker_grace_ms = Number(byId('shell-marker-grace').value);
     payload.ui_activation_timeout_ms = Number(byId('ui-activation-timeout').value);
@@ -1874,8 +2281,8 @@ form.addEventListener('submit', async (event) => {
     const report = await pollScan(activeScanId, generation);
     if (!renderReport(report, {generation,scanId:created.scan_id})) return;
     const coverage = report.coverage || {};
-    if (report.scan_status === 'FAILED' && report.authentication_status === 'FAILED') notify('Scan FAILED · Authentication FAILED · Route coverage NOT_STARTED · 0 routes tested', true);
-    else notify(`Execution finished · Coverage: ${coverage.coverage_status || coverage.scan_completeness || 'UNKNOWN'} · ${report.summary.routes_validated ?? report.pages} routes validated`);
+    if (report.scan_status === 'FAILED' && report.authentication_status === 'FAILED') notify(FAILURE_TITLES[report.authentication_error?.category] || 'Authentication failed · 0 routes tested', true);
+    else notify(`Execution finished · Coverage: ${coverage.coverage_status || coverage.scan_completeness || 'UNKNOWN'} · ${report.health_metrics?.validation_coverage?.validated ?? report.summary.routes_validated ?? report.pages} routes validated`);
   } catch (error) { if (isCurrentScan(generation) && !(error instanceof StaleScanResponse)) notify(error.message || 'Validation failed', true); }
   finally { if (isCurrentScan(generation)) { stopProgress(generation); runButton.disabled = buildIdentityMismatch; runButton.querySelector('span').textContent = 'Run validation'; } }
   } catch (error) { if (isCurrentScan(generation) && !(error instanceof StaleScanResponse)) notify(error.message || 'Validation failed', true); }
@@ -1892,12 +2299,36 @@ byId('authentication-hosts').addEventListener('input', updateAuthenticationConfi
 verifyBuildIdentity();
 // Bounds and defaults come from the backend request model, never from markup.
 const SCAN_SETTING_INPUTS = {max_pages:'pages',max_depth:'depth',max_redirects:'redirects',timeout_ms:'timeout',
+  probe_timeout_ms:'probe-timeout',probe_retries:'probe-retries',min_request_interval_ms:'probe-interval',
   total_timeout_ms:'total-timeout',slow_page_threshold_ms:'slow-threshold',render_settle_ms:'render-settle',
   min_observation_ms:'min-observation',network_quiet_ms:'network-quiet',network_settle_cap_ms:'network-settle-cap',shell_marker_grace_ms:'shell-marker-grace',ui_activation_timeout_ms:'ui-activation-timeout',
   menu_settle_ms:'menu-settle',max_navigation_actions:'navigation-actions',max_discovery_scrolls:'discovery-scrolls',
   per_route_timeout_ms:'per-route-timeout',discovery_timeout_ms:'discovery-timeout',navigation_timeout_ms:'navigation-timeout',
   authentication_timeout_ms:'authentication-timeout',api_timeout_ms:'api-timeout',readiness_timeout_ms:'readiness-timeout',
   session_refresh_interval_ms:'session-refresh-interval',session_recovery_attempts:'session-recovery-attempts'};
+const browserPicker = byId('browser-engine');
+browserPicker.closest('details').addEventListener('toggle', async (event) => {
+  if (!event.currentTarget.open) return;
+  const note = byId('browser-inventory');
+  try {
+    const data = await requestJson('/api/browsers', {}, 'Browser discovery');
+    const candidates = data.browsers.filter(b => b.mode === 'playwright');
+    for (const b of candidates) {
+      if (!['chromium','firefox','webkit','msedge','chrome','brave','opera','vivaldi'].includes(b.id)) continue;
+      let option = Array.from(browserPicker.options).find(item => item.value === b.id);
+      if (!option) {
+        option = new Option(b.label, b.id);
+        browserPicker.add(option);
+      }
+      option.textContent = b.label + ' · ' + b.rendering_engine + (b.headless ? '' : ' · unavailable');
+    }
+    const found = candidates.filter(b => b.headless).map(b => b.label);
+    note.textContent = found.length ? 'Detected on scanner host · ' + found.join(', ') + '. Launch is verified at scan time.' :
+      'No headless browser detected. Independent network probes can still run.';
+  } catch {
+    note.textContent = 'Inventory unavailable. The selected browser will be checked at launch.';
+  }
+});
 requestJson('/api/scan-settings', {}, 'Scan settings request').then((data) => {
   for (const [name, id] of Object.entries(SCAN_SETTING_INPUTS)) {
     const setting = data.settings?.[name], input = byId(id);
@@ -1908,7 +2339,7 @@ requestJson('/api/scan-settings', {}, 'Scan settings request').then((data) => {
   }
   const capacity = data.deployment?.max_concurrent_scans;
   if (Number.isInteger(capacity) && capacity > 0) byId('concurrency-limit').max = capacity;
-  for (const [name, id] of [['auto_allow_read_only_posts','auto-read-posts'],['auto_allow_session_renewal','auto-session-renewal']]) {
+  for (const [name, id] of [['auto_allow_read_only_posts','auto-read-posts'],['auto_allow_session_renewal','auto-session-renewal'],['include_sitemap','include-sitemap']]) {
     const setting = data.settings?.[name];
     if (setting && typeof setting.default === 'boolean') byId(id).checked = setting.default;
   }

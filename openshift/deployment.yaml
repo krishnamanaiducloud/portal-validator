@@ -12,6 +12,7 @@ metadata:
   name: portal-validator
 spec:
   replicas: 1
+  strategy: {type: Recreate}
   selector:
     matchLabels: {app: portal-validator}
   template:
@@ -19,12 +20,17 @@ spec:
       labels: {app: portal-validator}
     spec:
       automountServiceAccountToken: false
+      enableServiceLinks: false
+      nodeSelector: {kubernetes.io/os: linux, kubernetes.io/arch: amd64}
       securityContext:
         runAsNonRoot: true
         seccompProfile: {type: RuntimeDefault}
       containers:
       - name: portal-validator
-        image: docker.io/mohankrishna999/portal-validator:1.13.12@sha256:8409ca91befcbca9082da94fa2a118a67ed01698a004750c8320fddb5f1f15e1
+        # Unpublished candidate. Preload this exact OCI manifest or supply a verified mirror.
+        image: localhost/portal-validator:1.13.15.6-patched@sha256:6d35be34cdfcc503cbabdcd842395283ba0057dc3f16478833e98e75c46f80ab
+        imagePullPolicy: Never
+        args: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080", "--no-proxy-headers", "--no-access-log"]
         ports:
         - containerPort: 8080
         securityContext:
@@ -38,6 +44,10 @@ spec:
           requests: {cpu: "250m", memory: "512Mi"}
           limits: {cpu: "2", memory: "2Gi"}
         env:
+        - name: PORTAL_VALIDATOR_SECURE_MODE
+          value: "true"
+        - name: PORTAL_VALIDATOR_USERS_FILE
+          value: /etc/portal-validator/auth/users.json
         - name: SESSION_STATE_DIR
           value: /auth
         - name: MAX_CONCURRENT_SCANS
@@ -57,6 +67,9 @@ spec:
         - name: CHROMIUM_NSS_DB
           value: /tmp/portal-validator-home/.local/share/pki/nssdb
         volumeMounts:
+        - name: dashboard-users
+          mountPath: /etc/portal-validator/auth
+          readOnly: true
         - name: auth-state
           mountPath: /auth
           readOnly: true
@@ -75,9 +88,15 @@ spec:
           httpGet: {path: /healthz, port: 8080}
           initialDelaySeconds: 15
       volumes:
+      - name: dashboard-users
+        secret:
+          secretName: portal-validator-users
+          defaultMode: 0440
+          items: [{key: users.json, path: users.json}]
       - name: auth-state
         secret:
           secretName: portal-validator-auth
+          defaultMode: 0440
           optional: true
       - name: trusted-ca
         configMap:
@@ -102,11 +121,14 @@ spec:
   - port: 8080
     targetPort: 8080
 ---
-apiVersion: route.openshift.io/v1
-kind: Route
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
 metadata:
   name: portal-validator
 spec:
-  to: {kind: Service, name: portal-validator}
-  port: {targetPort: 8080}
-  tls: {termination: edge, insecureEdgeTerminationPolicy: Redirect}
+  podSelector:
+    matchLabels: {app: portal-validator}
+  policyTypes: [Ingress, Egress]
+  # Grant DNS and approved target endpoints in an operator-managed policy.
+  ingress: []
+  egress: []

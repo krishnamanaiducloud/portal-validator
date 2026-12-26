@@ -1,0 +1,14 @@
+Use a trusted terminal to check the rollout and open a local connection.
+
+  kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "portal-validator.fullname" . }} --timeout=5m
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "portal-validator.fullname" . }} 8080:8080
+
+Open http://127.0.0.1:8080 and check http://127.0.0.1:8080/healthz.
+The dashboard requires Secret {{ .Values.dashboard.usersSecret }} with users.json.
+Allow only approved target CIDRs and web ports in networkPolicy.allowTo.
+
+Startup requires ca-bundle.crt in ConfigMap {{ include "portal-validator.bundleName" . }}
+and at least one approved root CA in ConfigMap {{ .Values.trust.enterpriseConfigMap }}.
+{{- if .Values.trust.injectOpenShiftBundle }}
+OpenShift populates the managed bundle. Wait for injection before troubleshooting startup.
+{{- end }}

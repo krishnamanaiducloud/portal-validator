@@ -1,0 +1,54 @@
+# Local candidate. Load this exact Linux amd64 image on each eligible node.
+image:
+  repository: localhost/portal-validator
+  tag: "1.13.15.6-patched"
+  digest: sha256:6d35be34cdfcc503cbabdcd842395283ba0057dc3f16478833e98e75c46f80ab
+  pullPolicy: Never
+imagePullSecrets: []
+
+# Existing Secret. A missing or invalid users.json prevents service startup.
+dashboard:
+  usersSecret: portal-validator-users
+  allowedHosts: ["localhost", "127.0.0.1", "::1"]
+  allowedCIDRs: ["127.0.0.0/8", "::1/128"]
+  trustedProxyCIDRs: []
+
+# Existing ConfigMap (monitors.json) and single-writer claim must be set together.
+monitoring:
+  configMap: ""
+  existingClaim: ""
+  profilesConfigMap: ""
+  credentials: []
+
+# On OpenShift, set this to null and rely on the SCC-assigned group.
+fsGroup: 10001
+
+# Both inputs are required at startup. Use only public CA certificates.
+trust:
+  managedConfigMap: portal-validator-trusted-ca
+  enterpriseConfigMap: portal-validator-enterprise-ca
+  # On OpenShift, let the cluster populate a dedicated managed bundle instead.
+  injectOpenShiftBundle: false
+
+# Existing objects in the release namespace. Leave names empty to disable.
+sessionsSecret: ""
+authPoliciesConfigMap: ""
+readOnlyPolicyConfigMap: ""
+maxConcurrentScans: 2
+tmpSizeLimit: 1Gi
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    cpu: "2"
+    memory: 2Gi
+
+# By default only authorized operators using port-forward should have access.
+# Allow individual gateway pods by namespace and label when needed.
+networkPolicy:
+  enabled: true
+  allowFrom: []
+  allowClusterDNS: true
+  # Allowed destination CIDRs on web ports. Empty means no portal access.
+  allowTo: []

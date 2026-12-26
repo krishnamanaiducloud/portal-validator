@@ -1,0 +1,36 @@
+apiVersion: v2
+name: portal-validator-helm
+description: Validate authorized portals in Chromium and review TLS, redirects, authentication, resource errors and load times.
+type: application
+version: 1.13.16
+appVersion: "1.13.15.6-patched"
+kubeVersion: ">=1.25.0-0"
+home: https://github.com/krishnamanaiducloud/portal-validator
+sources:
+  - https://github.com/krishnamanaiducloud/portal-validator
+icon: https://raw.githubusercontent.com/krishnamanaiducloud/portal-validator/main/app/static/favicon.svg
+maintainers:
+  - name: Portal Validator maintainers
+    url: https://github.com/krishnamanaiducloud/portal-validator
+keywords:
+  - portal-validator
+  - browser
+  - playwright
+  - monitoring
+  - openshift
+annotations:
+  artifacthub.io/alternativeName: portal-validator
+  artifacthub.io/category: monitoring-logging
+  artifacthub.io/links: |
+    - name: Application documentation
+      url: https://github.com/krishnamanaiducloud/portal-validator#readme
+    - name: Container image
+      url: https://hub.docker.com/r/mohankrishna999/portal-validator
+  artifacthub.io/images: |
+    - name: portal-validator
+      image: localhost/portal-validator:1.13.15.6-patched@sha256:6d35be34cdfcc503cbabdcd842395283ba0057dc3f16478833e98e75c46f80ab
+      platforms:
+        - linux/amd64
+  artifacthub.io/changes: |
+    - kind: added
+      description: Require dashboard authorization and explicit portal egress, with optional existing claims for monitoring history.

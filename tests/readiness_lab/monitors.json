@@ -1,0 +1,14 @@
+[
+  {
+    "name": "training",
+    "target": "http://site-000.synthetic.test:8080/monitor",
+    "allow_private_networks": true,
+    "interval_seconds": 15,
+    "open_after": 2,
+    "recover_after": 2,
+    "assertions": [
+      {"kind": "http", "path": "/monitor", "expected_status": 200},
+      {"kind": "dom", "path": "/monitor", "selector": "main h1", "contains": "Training service ready"}
+    ]
+  }
+]

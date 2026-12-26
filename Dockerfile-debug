@@ -1,5 +1,6 @@
-ARG PRODUCTION_IMAGE=mohankrishna999/portal-validator:1.13.12
+ARG PRODUCTION_IMAGE=mohankrishna999/portal-validator:1.13.15.6-patched
 FROM ${PRODUCTION_IMAGE} AS production
+LABEL org.opencontainers.image.version="1.13.15.6-patched-debug"
 ARG APK_REPOSITORY=https://apk.cgr.dev/chainguard
 ARG TARGETARCH
 
@@ -34,7 +35,7 @@ RUN --mount=type=bind,source=requirements-dev.txt,target=/tmp/requirements-dev.t
     set -eu; \
     glibc_version="$(awk '/^P:/ { package=substr($0,3) } /^V:/ && package ~ /^glibc(-[0-9.]+)?$/ { print substr($0,3); exit }' /usr/lib/apk/db/installed)"; \
     test -n "$glibc_version"; \
-    test "$(apk version -t "$glibc_version" 2.44-r8)" != '<'; \
+    test "$(apk version -t "$glibc_version" 2.44-r38)" != '<'; \
     export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
     REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
     CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt; \
@@ -46,4 +47,4 @@ RUN --mount=type=bind,source=requirements-dev.txt,target=/tmp/requirements-dev.t
 USER 10001:10001
 EXPOSE 8080 5678
 ENTRYPOINT ["/app/container-entrypoint.sh"]
-CMD ["python", "-m", "debugpy", "--listen", "0.0.0.0:5678", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080", "--reload"]
+CMD ["python", "-m", "debugpy", "--listen", "0.0.0.0:5678", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080", "--no-proxy-headers", "--reload"]
