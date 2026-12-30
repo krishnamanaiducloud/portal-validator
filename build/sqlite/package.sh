@@ -1,6 +1,7 @@
 #!/bin/sh
 # Package real backports as a local downstream patch. Keys live only on a build tmpfs.
-set -eu -o pipefail
+# The Alpine build stage invokes sh -o pipefail.
+set -eu
 export LC_ALL=C SOURCE_DATE_EPOCH=1797984000
 arch="$(apk --print-arch)"
 test "$arch" = x86_64

@@ -23,7 +23,7 @@ FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c60
 RUN apk add --no-cache abuild openssl tar
 COPY --from=sqlite-build /pkg /pkg
 COPY build/sqlite/package.sh /package.sh
-RUN --network=none --mount=type=tmpfs,target=/sign sh /package.sh
+RUN --network=none --mount=type=tmpfs,target=/sign sh -o pipefail /package.sh
 
 
 FROM cgr.dev/chainguard/wolfi-base:latest@sha256:0832f44406b8c9adac5783a829e2cae1daa7a7f32f56e61135f13151995385fc AS runtime-base

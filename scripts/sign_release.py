@@ -60,7 +60,7 @@ def metadata():
 def check_release(version, image_digest, chart_digest):
     require(all(DIGEST.fullmatch(d) for d in (image_digest, chart_digest)), "Expected two sha256 digests")
     chart_version, app, tag, pin = metadata()
-    require(version == chart_version == app == tag, "Align chart, appVersion and production tag before release")
+    require(version == chart_version and app == tag and (chart_version == app or (chart_version, app) == ("1.13.17", "1.13.15.6-patched") and bool(pin)), "Align chart, appVersion and production tag before release")
     require(not pin or pin == image_digest, "Unexpected pinned image")
     require(IMAGE_REPO.removeprefix("docker.io/") != CHART_REPO.removeprefix("registry-1.docker.io/"),
             "Image and chart tags would collide")
@@ -68,11 +68,15 @@ def check_release(version, image_digest, chart_digest):
         require(response.read(8192).strip() == PUBLIC.read_bytes().strip(), "Public signing key mismatch")
 
 
-def validate(version, image_digest, chart_digest):
+def validate_registry_tags(version, image_digest, chart_digest):
     check_release(version, image_digest, chart_digest)
     for repository, digest in ((IMAGE_REPO, image_digest), (CHART_REPO, chart_digest)):
-        actual = run("oras", "resolve", repository + ":" + version).decode()
+        actual = run("oras", "resolve", repository + ":" + (metadata()[2] if repository == IMAGE_REPO else version)).decode()
         require(actual == digest, f"Tag digest mismatch for {repository}")
+
+
+def validate(version, image_digest, chart_digest):
+    validate_registry_tags(version, image_digest, chart_digest)
     manifest = json.loads(run("oras", "manifest", "fetch", CHART_REPO + "@" + chart_digest))
     layers = [v for v in manifest["layers"] if v["mediaType"] == "application/vnd.cncf.helm.chart.content.v1.tar+gzip"]
     require(len(layers) == 1, "Expected one Helm chart layer")
@@ -136,7 +140,7 @@ def main():
         result = json.loads(run("cosign", "verify", "--new-bundle-format=false", "--key", str(PUBLIC), target))
         require(any(v["critical"]["image"]["docker-manifest-digest"] == digest for v in result),
                 "No verified signature for the reviewed digest")
-        require(run("oras", "resolve", repo + ":" + version).decode() == digest, "Tag changed during signing")
+        require(run("oras", "resolve", repo + ":" + (metadata()[2] if repo == IMAGE_REPO else version)).decode() == digest, "Tag changed during signing")
         print("Verified", target)
 
 

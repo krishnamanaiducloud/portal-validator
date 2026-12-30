@@ -9,7 +9,7 @@ imagePullSecrets: []
 # Existing Secret. A missing or invalid users.json prevents service startup.
 dashboard:
   usersSecret: portal-validator-users
-  allowedHosts: ["localhost", "127.0.0.1", "::1"]
+  allowedHosts: ["127.0.0.1", "::1"]
   allowedCIDRs: ["127.0.0.0/8", "::1/128"]
   trustedProxyCIDRs: []
 

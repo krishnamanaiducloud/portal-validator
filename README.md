@@ -197,12 +197,11 @@ or that all user roles were tested. Review coverage before relying on the result
 ## Helm installation
 
 Prepare the credential Secret, trusted CA ConfigMaps and private namespace
-using the [installation guide](docs/installation.md). The signed package
-defaults to an offline image. Use both overrides below for Docker Hub.
+using the [installation guide](docs/installation.md). The chart pins the verified public image by digest. Offline users can preload this same image and set `image.pullPolicy=Never`.
 
 ```sh
 helm upgrade --install portal-validator oci://registry-1.docker.io/mohankrishna999/portal-validator-helm \
-  --version 1.13.16 --namespace portal-validator \
+  --version 1.13.17 --namespace portal-validator \
   --set-string image.repository=docker.io/mohankrishna999/portal-validator \
   --set-string image.pullPolicy=IfNotPresent --wait --timeout 5m
 ```

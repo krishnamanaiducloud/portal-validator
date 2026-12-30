@@ -18,7 +18,7 @@ patches = {
     "follow-fts5-content-rowid-check": "f9cbbafe7690782bd10369169e0576fbdc771180",
     "follow-result-value-no-pointer": "64d79a5962b8ab0dbc77526a41efdc3002c740b6",
     "follow-fts5-aux-cursor-eof-recheck": "ba0c2b9d4a8f3a74f72b5b6ba05bfc3b711740ed",
-    "token-eof": "16f67c7617d001c700c2d21720dd835aeca9239c",
+    "end-of-input": "16f67c7617d001c700c2d21720dd835aeca9239c",
     "index-colset": "a15b130777d681d6c5c4667282cc16cc1190ae36",
     "merge-64": "152da2a6123ffc311ffdf24a843fe0f3360a43c0",
     "index-overread": "9191c5ff8636ffec6551f95038c2975f102153c0",

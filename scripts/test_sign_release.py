@@ -18,6 +18,18 @@ class SigningChecks(unittest.TestCase):
     def test_chart_metadata(self):
         sign.metadata()
 
+    def test_separate_registry_tags(self):
+        chart, app, tag, pin = sign.metadata()
+        self.assertEqual(app, tag)
+        image_digest = pin or DIGEST
+        with patch.object(sign.urllib.request, "urlopen") as public, patch.object(
+            sign, "run", side_effect=[image_digest.encode(), OTHER.encode()]
+        ) as resolve:
+            public.return_value.__enter__.return_value.read.return_value = sign.PUBLIC.read_bytes()
+            sign.validate_registry_tags(chart, image_digest, OTHER)
+        self.assertEqual(resolve.call_args_list[0].args[-1], sign.IMAGE_REPO + ":" + tag)
+        self.assertEqual(resolve.call_args_list[1].args[-1], sign.CHART_REPO + ":" + chart)
+
     def test_missing_digest(self):
         with self.assertRaisesRegex(SystemExit, "sha256"):
             sign.check_release("1.0.0", "latest", OTHER)

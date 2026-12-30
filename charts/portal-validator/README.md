@@ -6,11 +6,11 @@ This chart runs one instance with an internal dashboard and API.
 
 | Component | Release |
 | --- | --- |
-| Chart | `1.13.16` |
+| Chart | `1.13.17` |
 | Production image | `docker.io/mohankrishna999/portal-validator:1.13.15.6-patched` |
 | OCI manifest digest | `sha256:6d35be34cdfcc503cbabdcd842395283ba0057dc3f16478833e98e75c46f80ab` |
 
-The default Linux amd64 image includes managed Chromium. The digest pins the release. For offline installations, preload the pinned image on each eligible node and set both `--set image.repository=localhost/portal-validator` and `--set image.pullPolicy=Never`. Keep the same digest.
+The default Linux amd64 image includes managed Chromium. The digest pins the release. For offline installations, preload the pinned image on each eligible node and set `--set image.pullPolicy=Never` with that same public image name. Keep the same digest.
 
 ## Before installing
 
@@ -63,7 +63,7 @@ platform assigns its own supplemental group for Secret and volume access.
 ## Install and check health
 
 ```sh
-helm upgrade --install portal-validator ./charts/portal-validator \
+helm upgrade --install portal-validator oci://registry-1.docker.io/mohankrishna999/portal-validator-helm --version 1.13.17 \
   --namespace portal-validator --wait --timeout 5m
 
 kubectl -n portal-validator rollout status deployment/portal-validator

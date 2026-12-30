@@ -1,5 +1,13 @@
 # Install Portal Validator 1.13.15.6-patched
 
+The current chart is `1.13.17`. It uses the verified public image digest shown below. After preparing the required access Secret and trusted CA, run
+
+```sh
+helm upgrade --install portal-validator oci://registry-1.docker.io/mohankrishna999/portal-validator-helm --version 1.13.17 --namespace portal-validator --wait --timeout 5m
+```
+
+## Historical release verification for chart 1.13.16
+
 The production image is Linux AMD64 only. Helm chart `1.13.16` pins the image by
 tag and manifest digest. The original package defaults to a preloaded image with
 a local repository name and pull policy `Never`. The Docker Hub command below

@@ -1,0 +1,45 @@
+{
+  "digest": "sha256:6d35be34cdfcc503cbabdcd842395283ba0057dc3f16478833e98e75c46f80ab",
+  "sha256": {
+    "grype": "d8540f5f6722960716f15ed48557c60d79935211634906b5e0bd070cad5843a9",
+    "layers": "ba9f1cb9cc27109fce88691dc3fc83b4c50c994778cdae14c541d7e61ccc5bfa",
+    "sbom": "2e9f8011fd0882e9f562be97305f472186372fdff72275f7f4b3703549059b81",
+    "trivy": "ed15073c921b7cf0dba6e7c0942ab5b8cbf271d1417b401df70331fd6c7817bb",
+    "cdx": "0bdcd268dfca168b2262f332cda7fc7d1b5afd09c031be2041a318f79a3a4666"
+  },
+  "trivy_db": "2026-12-29T19:07:49.010187878Z",
+  "grype_db": "2026-12-30T06:20:26Z",
+  "scanned": "2026-12-30T12:35:54.107927478-06:00",
+  "advisories": [
+    {
+      "advisory": "CVE-2026-157324",
+      "package": "busybox",
+      "version": "1.38.0-r4",
+      "severity": "High",
+      "fixed_version": "no version listed by scanner",
+      "applicable": "no",
+      "status": "NOT AFFECTED",
+      "upstream": "https://cveawg.mitre.org/api/cve/CVE-2026-157324",
+      "evidence": "The CNA identifies httpd. The BusyBox binary lists 219 applets. httpd is absent from the compiled applet list. Binary SHA256 1659f900713a72080aa40d8ecf29cb9428f292b8762c4521dab2481506236964.",
+      "reviewer": "Automated release evidence review",
+      "action": "Recheck busybox --list on any package change",
+      "reviewed": "2026-12-30T18:45:00+00:00",
+      "recheck": "2027-01-28T00:00:00+00:00"
+    },
+    {
+      "advisory": "CVE-2026-157325",
+      "package": "busybox",
+      "version": "1.38.0-r4",
+      "severity": "Medium",
+      "fixed_version": "no version listed by scanner",
+      "applicable": "no",
+      "status": "NOT AFFECTED",
+      "upstream": "https://cveawg.mitre.org/api/cve/CVE-2026-157325",
+      "evidence": "The CNA identifies wget. The BusyBox binary lists 219 applets. wget is absent from the compiled applet list. Binary SHA256 1659f900713a72080aa40d8ecf29cb9428f292b8762c4521dab2481506236964.",
+      "reviewer": "Automated release evidence review",
+      "action": "Recheck busybox --list on any package change",
+      "reviewed": "2026-12-30T18:45:00+00:00",
+      "recheck": "2027-01-28T00:00:00+00:00"
+    }
+  ]
+}
