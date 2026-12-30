@@ -6,15 +6,11 @@ This chart runs one instance with an internal dashboard and API.
 
 | Component | Release |
 | --- | --- |
-| Local chart | `1.13.16` |
-| Local image | `localhost/portal-validator:1.13.15.6-patched` |
+| Chart | `1.13.16` |
+| Production image | `docker.io/mohankrishna999/portal-validator:1.13.15.6-patched` |
 | OCI manifest digest | `sha256:6d35be34cdfcc503cbabdcd842395283ba0057dc3f16478833e98e75c46f80ab` |
 
-This local package targets Linux AMD64 with the managed Chromium browser.
-The manifest digest identifies the exact build. Preload it on
-each eligible node with the repository digest alias shown in the manifest.
-The chart uses `imagePullPolicy: Never` to avoid an unintended registry pull.
-An older published image may silently ignore the new access controls.
+The default Linux amd64 image includes managed Chromium. The digest pins the release. For offline installations, preload the pinned image on each eligible node and set both `--set image.repository=localhost/portal-validator` and `--set image.pullPolicy=Never`. Keep the same digest.
 
 ## Before installing
 
@@ -105,7 +101,7 @@ contents, tokens and private keys out of Helm values and release history.
 | `resources.limits` | `2`, `2Gi` | CPU and memory limits. |
 | `tmpSizeLimit` | `1Gi` | Disk-backed temporary storage for browser and trust state. |
 | `image.repository`, `image.tag`, `image.digest` | Release above | Set all three together for a mirror or another verified build. |
-| `image.pullPolicy`, `imagePullSecrets` | `Never`, `[]` | Pull behavior and existing registry Secret references. |
+| `image.pullPolicy`, `imagePullSecrets` | `IfNotPresent`, `[]` | Pull behavior and existing registry Secret references. |
 | `dashboard.usersSecret` | `portal-validator-users` | Existing Secret containing `users.json`. |
 | `dashboard.allowedHosts`, `dashboard.allowedCIDRs` | Loopback | Accepted Host names and client addresses. |
 | `dashboard.trustedProxyCIDRs` | `[]` | Trusted TLS terminators that overwrite forwarded client and protocol headers. |
@@ -149,3 +145,7 @@ The Recreate rollout keeps a single owner of the local SQLite database.
 Back up the history separately from configuration and identity secrets before
 changing storage. Restoring a snapshot requires a fresh database path and a
 stopped writer. Never place the database on a shared multi-writer filesystem.
+
+## Signature verification
+
+For releases signed with the [Cosign release key](https://raw.githubusercontent.com/krishnamanaiducloud/portal-validator/main/cosign.pub), check the SHA-256 fingerprint of the DER public key against `artifacthub.io/signKey` and a trusted copy. Verify the immutable chart manifest digest using `cosign verify --key cosign.pub --new-bundle-format=false registry-1.docker.io/mohankrishna999/portal-validator-helm@sha256:<digest>`. The Signed badge depends on registry evidence for each version.

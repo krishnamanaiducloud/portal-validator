@@ -19,6 +19,10 @@ keywords:
   - monitoring
   - openshift
 annotations:
+  artifacthub.io/signKey: |
+    fingerprint: F5633256A9BA53D76A1C9C73FC408ACD46565C94CFCB9154910EE0B15AD53F92
+    url: https://raw.githubusercontent.com/krishnamanaiducloud/portal-validator/main/cosign.pub
+  artifacthub.io/license: NOASSERTION
   artifacthub.io/alternativeName: portal-validator
   artifacthub.io/category: monitoring-logging
   artifacthub.io/links: |
@@ -28,7 +32,7 @@ annotations:
       url: https://hub.docker.com/r/mohankrishna999/portal-validator
   artifacthub.io/images: |
     - name: portal-validator
-      image: localhost/portal-validator:1.13.15.6-patched@sha256:6d35be34cdfcc503cbabdcd842395283ba0057dc3f16478833e98e75c46f80ab
+      image: docker.io/mohankrishna999/portal-validator:1.13.15.6-patched@sha256:6d35be34cdfcc503cbabdcd842395283ba0057dc3f16478833e98e75c46f80ab
       platforms:
         - linux/amd64
   artifacthub.io/changes: |

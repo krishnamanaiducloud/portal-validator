@@ -1,9 +1,9 @@
-# Local candidate. Load this exact Linux amd64 image on each eligible node.
+# Published Linux amd64 image pinned to its verified manifest digest.
 image:
-  repository: localhost/portal-validator
+  repository: docker.io/mohankrishna999/portal-validator
   tag: "1.13.15.6-patched"
   digest: sha256:6d35be34cdfcc503cbabdcd842395283ba0057dc3f16478833e98e75c46f80ab
-  pullPolicy: Never
+  pullPolicy: IfNotPresent
 imagePullSecrets: []
 
 # Existing Secret. A missing or invalid users.json prevents service startup.

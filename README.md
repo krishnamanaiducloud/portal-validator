@@ -945,3 +945,36 @@ redacted or excluded at the centralized logging boundary.
 - `HTTP_ERROR`: navigation completed but the server returned an HTTP error.
 - `NAVIGATION_ERROR`: inspect the sanitized redirect chain and browser error;
   common causes are malformed redirects, redirect loops, or redirect limits.
+
+## Local release signing
+
+Use [the release public key](https://raw.githubusercontent.com/krishnamanaiducloud/portal-validator/main/cosign.pub) to verify signatures from this signing identity.
+The fingerprint is the uppercase SHA-256 of the DER SubjectPublicKeyInfo.
+It is `F5633256A9BA53D76A1C9C73FC408ACD46565C94CFCB9154910EE0B15AD53F92`. A chart annotation alone cannot establish a signature.
+
+After the product tests, scans and local installation checks, review both
+OCI manifest digests against the build evidence. Use Python 3.10+, PyYAML,
+OpenSSL, ORAS and Cosign 3 in a trusted local terminal. Set `COSIGN_KEY`
+to the path of the encrypted private key outside Git. Use the same version
+for the chart, appVersion and production image. Preserve existing tags.
+The following step is mandatory for a release to succeed.
+
+```sh
+python3 scripts/sign_release.py "$VERSION" "$IMAGE_DIGEST" "$CHART_DIGEST" || exit 1
+python3 scripts/sign_release.py --verify-only "$VERSION" "$IMAGE_DIGEST" "$CHART_DIGEST" || exit 1
+```
+
+Before uploading, use `--preflight` with the same arguments to check the version, key and signing inputs. Publish only unused tags. Confirm the anonymous installation after signing.
+
+The first command prompts locally and publishes legacy Cosign signatures by
+digest. Both commands check the tag bindings, public key, Helm layer and
+verified signatures. Stop on any failure. Never overwrite a release to retry
+signing. For older releases with independent version numbers, verify the
+exact manifest references from the release record directly.
+
+```sh
+cosign verify --new-bundle-format=false --key cosign.pub "docker.io/mohankrishna999/portal-validator@$IMAGE_DIGEST"
+cosign verify --new-bundle-format=false --key cosign.pub "registry-1.docker.io/mohankrishna999/portal-validator-helm@$CHART_DIGEST"
+```
+
+The chart records `NOASSERTION` because the project does not declare a distribution license. This field grants no additional rights.
