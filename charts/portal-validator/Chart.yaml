@@ -20,7 +20,7 @@ keywords:
   - openshift
 annotations:
   artifacthub.io/signKey: |
-    fingerprint: F5633256A9BA53D76A1C9C73FC408ACD46565C94CFCB9154910EE0B15AD53F92
+    fingerprint: 58B25BCD190E2D6905DCCA4B012EAB6F4B8903FFEE044FB5266FBDC5296379D1
     url: https://raw.githubusercontent.com/krishnamanaiducloud/portal-validator/main/cosign.pub
   artifacthub.io/license: NOASSERTION
   artifacthub.io/alternativeName: portal-validator

@@ -950,7 +950,7 @@ redacted or excluded at the centralized logging boundary.
 
 Use [the release public key](https://raw.githubusercontent.com/krishnamanaiducloud/portal-validator/main/cosign.pub) to verify signatures from this signing identity.
 The fingerprint is the uppercase SHA-256 of the DER SubjectPublicKeyInfo.
-It is `F5633256A9BA53D76A1C9C73FC408ACD46565C94CFCB9154910EE0B15AD53F92`. A chart annotation alone cannot establish a signature.
+It is `58B25BCD190E2D6905DCCA4B012EAB6F4B8903FFEE044FB5266FBDC5296379D1`. A chart annotation alone cannot establish a signature.
 
 After the product tests, scans and local installation checks, review both
 OCI manifest digests against the build evidence. Use Python 3.10+, PyYAML,
